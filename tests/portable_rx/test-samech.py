@@ -147,4 +147,12 @@ a=s.index('iwx_rx_mpdu_mq(struct');b=s.index("\nvoid ItlIwx::",a);assert hashlib
 # -itlawdlamsdutx (A-MSDU send, step A2): our send agreement keeps the answer's A-MSDU bit per slot and clears it on
 # a DELBA of that session (added lines only; the answer's matching and every receive check are unchanged).
 # Both merged for 0.7.0-alpha.4 (second-channel steps 2b-2d and the A-MSDU send agreement).
-a=s.index('iwx_rx_frame(struct');b=s.index("\nvoid ItlIwx::",a);assert hashlib.sha256(s[a:b].encode()).hexdigest()=='7567eeb97bf2f9a167f10cafa9b96faa7b5279de990300ed9e55405c54260795'
+# The opt-in receive-reply experiment adds only this qualified timing hint.
+# Pin the addition separately, then retain the original whole-function baseline
+# hash: every existing receive/address/channel/BA check must remain byte-identical.
+reply_note = '                        if (awdlReceiveReplyEnabled && awdlPeer.receiveReply.note(\n                            awdlPeer.lastUS, uint32_t(sc->sc_generation), awdlCoexToken, awdlPeer.epoch,\n                            !(cf[4] & 1) && dataLen >= 1200 && awdlCoexAddrKnown &&\n                                ItlAWDL::sameAddress(view.destination, awdlCoexAddr),\n                            !ch6Group && !secondChannel && unsigned(chanidx) == awdlCoexChannel))\n                            ++awdlReceiveReplyHints;\n'
+a=s.index('iwx_rx_frame(struct');b=s.index("\nvoid ItlIwx::",a)
+rx_frame=s[a:b]
+reply_note=unrename(reply_note)
+assert rx_frame.count(reply_note)==1
+assert hashlib.sha256(rx_frame.replace(reply_note,'',1).encode()).hexdigest()=='7567eeb97bf2f9a167f10cafa9b96faa7b5279de990300ed9e55405c54260795'

@@ -8,6 +8,7 @@
 #include "AWDLBlockAck.hpp"
 #include "AWDLAmsdu.hpp"
 #include "AWDLPeerSchedule.hpp"
+#include "AWDLReceiveReply.hpp"
 namespace ItlAWDL {
 // Firmware stations for AWDL peers: 3, then 5 and up. 0 is the Wi-Fi network's, 1 the aux station, 2 the
 // listener's and 4 the scheduler's channel-6 station (kAwdlCh6TxStaId).
@@ -57,6 +58,7 @@ struct PeerSlot {
     uint32_t aggFailStreak = 0;  // aggregate copies that failed in a row (a held frame waits for the next try)
     bool probeTried = false;
     uint64_t probeUntilUS = 0, lastRxPayloadUS = 0;
+    ReceiveReplyHint receiveReply{}; // exact listener/generation/peer-epoch local RX evidence
     // A further slot's own count of payload-sized frames to the peer (the bulk detector's input) and of our
     // ADDBA requests in the current round. Slot 0 uses the listener-wide awdlCoexTxDestFrames and BaTxAsks.
     uint32_t txFrames = 0, txAsks = 0;

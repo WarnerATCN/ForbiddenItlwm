@@ -93,6 +93,10 @@ static uint32_t awdlPeerSlotAdds, awdlPeerSlotRemoves, awdlPeerSlotFailures;
 static uint32_t awdlPeerTxQueues, awdlPeerGateHolds, awdlPeerGateForced, awdlPeerPauses, awdlCoexPauseResumeFailures,
     awdlCoexResumeRetirements;
 static bool awdlCoexBaPeerPauseEnabled = true, awdlCoexMovePending, awdlCoexTxHalted, awdlCoexGate = true;
+static bool awdlReceiveReplyEnabled, awdlSchedSecondTuned, awdlSchedSecondSwitching, awdlSchedSecondDraining;
+static int awdlCoexPhyUncertainGen = -1;
+static uint32_t awdlReceiveReplyGatePasses;
+
 // Step 2b (-itlschedsecondtx) is off here: no peer is ever on a visited second channel.
 static uint32_t awdlSchedSecondPeerHere;
 static bool awdlSchedSecondPeerThere(ieee80211com *, const ItlAWDL::PeerSchedule &, uint64_t) { return false; }
@@ -441,6 +445,31 @@ int main() {
         awdlCoexGate = false;
         assert(!awdlPeerGateClosed(d, clockUS));                            // -itlawdlcoexnogate
         awdlCoexGate = true;
+        // Exercise the extracted production gate, including default-off and
+        // physical-channel guards, rather than only the hint's pure helper.
+        d.gateSinceUS = 0; d.gateKind = 0;
+        assert(d.receiveReply.note(clockUS, awdlCoexGeneration, awdlCoexToken, d.epoch, true, true));
+        assert(awdlPeerGateClosed(d, clockUS));                            // flag off retains the hold
+        awdlReceiveReplyEnabled = true;
+        assert(!awdlPeerGateClosed(d, clockUS));
+        assert(awdlReceiveReplyGatePasses == 1);
+        for (unsigned guard = 0; guard < 4; ++guard) {
+            awdlSchedSecondTuned = guard == 0;
+            awdlSchedSecondSwitching = guard == 1;
+            awdlSchedSecondDraining = guard == 2;
+            awdlCoexPhyUncertainGen = guard == 3 ? awdlCoexGeneration : -1;
+            d.gateSinceUS = 0; d.gateKind = 0;
+            assert(awdlPeerGateClosed(d, clockUS));
+        }
+        awdlSchedSecondTuned = awdlSchedSecondSwitching = awdlSchedSecondDraining = false;
+        awdlCoexPhyUncertainGen = -1;
+        ++d.epoch; d.gateSinceUS = 0; d.gateKind = 0;
+        assert(awdlPeerGateClosed(d, clockUS));                            // stale station ownership
+        --d.epoch;
+        d.gateSinceUS = 0; d.gateKind = 0;
+        assert(awdlPeerGateClosed(d, clockUS + ItlAWDL::kReceiveReplyWindowUS));
+        assert(awdlReceiveReplyGatePasses == 1);
+        awdlReceiveReplyEnabled = false;
         d.scheduleToken = awdlCoexToken + 1;                                // a schedule from another listener
         assert(!awdlPeerGateClosed(d, clockUS));
         hardware.txq[6].queued = 0;

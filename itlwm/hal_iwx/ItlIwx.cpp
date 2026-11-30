@@ -6895,6 +6895,9 @@ static bool awdlCoexPeerHandoffEnabled;
 static bool awdlPeerHandoffEnabled() { return awdlCoexPeerHandoffEnabled; }
 static ItlAWDL::PeerHandoff awdlCoexPeerHandoff;
 static uint32_t awdlCoexPeerHandoffRetired, awdlCoexPeerHandoffErrors;
+// Opt-in -itlawdlcoexsingle24: keep non-aggregated unicast data on the
+// existing OFDM24 baseline. Aggregation, group and management paths are unchanged.
+static bool awdlCoexSingle24;
 static unsigned awdlCoexRateStep;
 static uint32_t awdlCoexRateWindowOK, awdlCoexRateWindowFailed, awdlCoexRateUps, awdlCoexRateDowns;
 // Steps 4 and 5 are VHT 80 MHz, two streams, MCS 4 and 7, only while the listener is at 80 MHz.
@@ -7077,6 +7080,11 @@ static uint32_t awdlCoexHolds, awdlCoexHoldTicks, awdlCoexHoldForced;
 // the aggregate queue's single frames failed 1,379 of 7,137 times at the retry limit. With the gate, the
 // station pause also covers frames already in the aggregate queue, not only a bulk send.
 static bool awdlCoexGate = true;
+// Experimental -itlawdlrxreply: recent local payload is direct evidence that the
+// same peer was on this channel. Let the normal FIFO send replies for 100 ms,
+// without changing channel eligibility, aggregation ordering or station pause.
+static bool awdlReceiveReplyEnabled;
+static uint32_t awdlReceiveReplyHints, awdlReceiveReplyGatePasses;
 static uint64_t awdlCoexGateSinceUS, awdlCoexGateLimitUS;
 static uint8_t awdlCoexGateKind;
 static uint32_t awdlCoexGateHolds, awdlCoexGateAwayTicks, awdlCoexGateDozeTicks, awdlCoexGateForced;
@@ -7101,7 +7109,13 @@ static bool awdlPeerGateClosed(ItlAWDL::PeerSlot &p, uint64_t now)
     }
     const bool dozing = p.schedule.presentEntries() <= ItlAWDL::kPeerDozeMaxEntries &&
         (!p.scheduleRxUS || now - p.scheduleRxUS > kAwdlGateAwakeUS);
-    const auto gate = p.schedule.sendGate(now, dozing, kAwdlGateAwWindowUS);
+    const auto predicted = p.schedule.sendGate(now, dozing, kAwdlGateAwWindowUS);
+    const bool reply = awdlReceiveReplyEnabled && predicted != ItlAWDL::PeerSchedule::SendGate::Open &&
+        p.receiveReply.active(now, uint32_t(awdlCoexGeneration), awdlCoexToken, p.epoch,
+            !awdlSchedSecondTuned && !awdlSchedSecondSwitching && !awdlSchedSecondDraining &&
+            awdlCoexPhyUncertainGen != awdlCoexGeneration);
+    const auto gate = reply ? ItlAWDL::PeerSchedule::SendGate::Open : predicted;
+    if (reply) ++awdlReceiveReplyGatePasses;
     if (gate == ItlAWDL::PeerSchedule::SendGate::Open) {
         p.gateSinceUS = 0;
         p.gateKind = 0;
@@ -7216,6 +7230,18 @@ static uint8_t awdlCoexSlotToken[nitems(awdlCoexSlotKind)]; // Dialog token (ADD
 static uint8_t awdlCoexSlotPeer[nitems(awdlCoexSlotKind)];  // Which peer slot a management frame is for.
 static uint16_t awdlCoexSlotEnqueueId[nitems(awdlCoexSlotKind)];
 static uint32_t awdlCoexUcastOK, awdlCoexUcastFailed, awdlCoexGroupOK, awdlCoexGroupFailed;
+// Read-only, single-frame firmware outcomes. These never select a rate, alter
+// retries or change queue/pause policy. Only the attributed status slot records.
+static uint32_t awdlCoexUcastRaw, awdlCoexUcastRate, awdlCoexUcastRetries;
+static uint32_t awdlCoexUcastFailRaw, awdlCoexUcastFailRate, awdlCoexUcastFailRetries;
+static uint64_t awdlCoexUcastAtUS, awdlCoexUcastFailAtUS;
+static int awdlCoexUcastGeneration, awdlCoexUcastFailGeneration;
+// Keep the exact submitted command alongside the completion. The firmware's
+// initial_rate is a reported outcome, not proof of the host's requested rate.
+// Read the still-owned ring command, never a reclaimed neighbour or packet data.
+static uint32_t awdlCoexUcastRequestedRate, awdlCoexUcastRequestedFlags, awdlCoexUcastRequestedLength;
+static uint32_t awdlCoexUcastFailRequestedRate, awdlCoexUcastFailRequestedFlags, awdlCoexUcastFailRequestedLength;
+static uint32_t awdlCoexUcastPeerCurrent, awdlCoexUcastFailPeerCurrent;
 static uint32_t awdlCoexDataRxUcast, awdlCoexDataRxGroup, awdlCoexPromiscDropped;
 static bool awdlCoexPromiscLive;      // Applied: the firmware accepted a MAC command that set it.
 static bool awdlCoexPromiscUncertain; // A MAC command failed: the firmware may hold either filter.
@@ -7507,6 +7533,7 @@ static void awdlCoexPublish()
             root->setProperty("ITLAWDLCoexPeerHandoffRetired", awdlCoexPeerHandoffRetired, 32);
             root->setProperty("ITLAWDLCoexPeerHandoffErrors", awdlCoexPeerHandoffErrors, 32);
             root->setProperty("ITLAWDLCoexRateStep", uint32_t(awdlCoexRateStep), 32);
+            root->setProperty("ITLAWDLCoexSingle24", awdlCoexSingle24);
             root->setProperty("ITLAWDLCoexRateUps", awdlCoexRateUps, 32);
             root->setProperty("ITLAWDLCoexRateDowns", awdlCoexRateDowns, 32);
             root->setProperty("ITLAWDLCoexMgmtOK", awdlCoexMgmtOK, 32);
@@ -7627,6 +7654,9 @@ static void awdlCoexPublish()
             root->setProperty("ITLAWDLCoexHoldForced", awdlCoexHoldForced, 32);
             root->setProperty("ITLAWDLCoexGate", awdlCoexGate);
             root->setProperty("ITLAWDLCoexGateHolds", awdlCoexGateHolds, 32);
+            root->setProperty("ITLAWDLReceiveReplyEnabled", awdlReceiveReplyEnabled);
+            root->setProperty("ITLAWDLReceiveReplyHints", awdlReceiveReplyHints, 32);
+            root->setProperty("ITLAWDLReceiveReplyGatePasses", awdlReceiveReplyGatePasses, 32);
             root->setProperty("ITLAWDLCoexGateAwayTicks", awdlCoexGateAwayTicks, 32);
             root->setProperty("ITLAWDLCoexGateDozeTicks", awdlCoexGateDozeTicks, 32);
             root->setProperty("ITLAWDLCoexGateForced", awdlCoexGateForced, 32);
@@ -7667,6 +7697,26 @@ static void awdlCoexPublish()
             root->setProperty("ITLAWDLCoexDataRxGroup", awdlCoexDataRxGroup, 32);
             root->setProperty("ITLAWDLCoexUcastOK", awdlCoexUcastOK, 32);
             root->setProperty("ITLAWDLCoexUcastFailed", awdlCoexUcastFailed, 32);
+            {
+                char diagnostic[384];
+                snprintf(diagnostic, sizeof(diagnostic),
+                    "v1 raw=%u code=%u reportedRate=%u retries=%u atUS=%llu generation=%d "
+                    "failRaw=%u failCode=%u failReportedRate=%u failRetries=%u failAtUS=%llu failGeneration=%d policyWrites=0",
+                    awdlCoexUcastRaw, awdlCoexUcastRaw & IWX_TX_STATUS_MSK, awdlCoexUcastRate,
+                    awdlCoexUcastRetries, static_cast<unsigned long long>(awdlCoexUcastAtUS), awdlCoexUcastGeneration,
+                    awdlCoexUcastFailRaw, awdlCoexUcastFailRaw & IWX_TX_STATUS_MSK, awdlCoexUcastFailRate,
+                    awdlCoexUcastFailRetries, static_cast<unsigned long long>(awdlCoexUcastFailAtUS), awdlCoexUcastFailGeneration);
+                root->setProperty("ITLAWDLCoexUcastOutcome", diagnostic);
+                char submitted[384];
+                snprintf(submitted, sizeof(submitted),
+                    "v1 requestedRate=%u flags=%u length=%u peerCurrent=%u atUS=%llu generation=%d "
+                    "failRequestedRate=%u failFlags=%u failLength=%u failPeerCurrent=%u failAtUS=%llu failGeneration=%d policyWrites=0",
+                    awdlCoexUcastRequestedRate, awdlCoexUcastRequestedFlags, awdlCoexUcastRequestedLength,
+                    awdlCoexUcastPeerCurrent, static_cast<unsigned long long>(awdlCoexUcastAtUS), awdlCoexUcastGeneration,
+                    awdlCoexUcastFailRequestedRate, awdlCoexUcastFailRequestedFlags, awdlCoexUcastFailRequestedLength,
+                    awdlCoexUcastFailPeerCurrent, static_cast<unsigned long long>(awdlCoexUcastFailAtUS), awdlCoexUcastFailGeneration);
+                root->setProperty("ITLAWDLCoexUcastSubmitted", submitted);
+            }
             root->setProperty("ITLAWDLCoexGroupOK", awdlCoexGroupOK, 32);
             {
                 char mc[160];
@@ -9207,7 +9257,15 @@ awdlCoexDataPump(struct iwx_softc *sc, unsigned budget)
         const uint64_t gateNowUS = awdlUptimeUS();
         const bool dozing = awdlCoexPeerSchedule.presentEntries() <= ItlAWDL::kPeerDozeMaxEntries &&
             (!awdlCoexSchedPeerRxUS || gateNowUS - awdlCoexSchedPeerRxUS > kAwdlGateAwakeUS);
-        const auto gate = awdlCoexPeerSchedule.sendGate(gateNowUS, dozing, kAwdlGateAwWindowUS);
+        const auto predicted = awdlCoexPeerSchedule.sendGate(gateNowUS, dozing, kAwdlGateAwWindowUS);
+        const bool reply = awdlReceiveReplyEnabled && awdlPeer.added &&
+            ItlAWDL::sameAddress(awdlCoexSchedPeer, awdlPeer.addr) &&
+            predicted != ItlAWDL::PeerSchedule::SendGate::Open &&
+            awdlPeer.receiveReply.active(gateNowUS, uint32_t(awdlCoexGeneration), awdlCoexToken, awdlPeer.epoch,
+                !awdlSchedSecondTuned && !awdlSchedSecondSwitching && !awdlSchedSecondDraining &&
+                awdlCoexPhyUncertainGen != awdlCoexGeneration);
+        const auto gate = reply ? ItlAWDL::PeerSchedule::SendGate::Open : predicted;
+        if (reply) ++awdlReceiveReplyGatePasses;
         if (gate == ItlAWDL::PeerSchedule::SendGate::Open) {
             awdlCoexGateSinceUS = 0;
             awdlCoexGateKind = 0;
@@ -9801,6 +9859,7 @@ awdlCoexBaAddPeer(struct iwx_softc *sc, ItlAWDL::PeerSlot &awdlPeer, const uint8
     awdlPeer.amsduTlc = ItlAWDL::AmsduTlcState{};
     awdlPeer.queueAllocPending = false;
     ++awdlPeer.epoch;
+    awdlPeer.receiveReply.clear();
     awdlPeer.delbaWaitTid = -1;
     memset(awdlPeer.rxTidLastUS, 0, sizeof(awdlPeer.rxTidLastUS));
     awdlPeer.pause.paused = false;
@@ -12020,6 +12079,12 @@ iwx_rx_frame(struct iwx_softc *sc, mbuf_t m, int chanidx,
                             (void)awdlCoexPeerKnown(cf + 10, awdlPeer.lastUS, true);
                         if (!(cf[4] & 1) && dataLen >= 1200)
                             awdlPeer.lastRxPayloadUS = awdlPeer.lastUS;
+                        if (awdlReceiveReplyEnabled && awdlPeer.receiveReply.note(
+                            awdlPeer.lastUS, uint32_t(sc->sc_generation), awdlCoexToken, awdlPeer.epoch,
+                            !(cf[4] & 1) && dataLen >= 1200 && awdlCoexAddrKnown &&
+                                ItlAWDL::sameAddress(view.destination, awdlCoexAddr),
+                            !ch6Group && !secondChannel && unsigned(chanidx) == awdlCoexChannel))
+                            ++awdlReceiveReplyHints;
                         // QoS data to us: TID in the QoS control field. Group data and TIDs 8-15 can't belong to
                         // a receive session, so they don't keep one alive.
                         if ((cf[0] & 0xf0) == 0x80 && dataLen >= 26 && !(cf[4] & 1) && (cf[24] & 0x0f) < 8 &&
@@ -13413,6 +13478,37 @@ iwx_rx_tx_cmd(struct iwx_softc *sc, struct iwx_rx_packet *pkt,
                 if (kind < kCoexSlotBaAnswer)
                     ++(ok ? awdlCoexDataOK : awdlCoexDataFailed);
                 if (kind == 2) {
+                    // own was checked above; all other reclaimed slots skip this.
+                    // The slot has not been released yet. Both command layouts
+                    // contain only the fields the TX path wrote before submission.
+                    if (sc->sc_device_family >= IWX_DEVICE_FAMILY_AX210) {
+                        const auto *sent = reinterpret_cast<const iwx_tx_cmd_gen3 *>(ring->cmd[slot].data);
+                        awdlCoexUcastRequestedRate = le32toh(sent->rate_n_flags);
+                        awdlCoexUcastRequestedFlags = le16toh(sent->flags);
+                        awdlCoexUcastRequestedLength = le16toh(sent->len);
+                    } else {
+                        const auto *sent = reinterpret_cast<const iwx_tx_cmd_gen2 *>(ring->cmd[slot].data);
+                        awdlCoexUcastRequestedRate = le32toh(sent->rate_n_flags);
+                        awdlCoexUcastRequestedFlags = le32toh(sent->flags);
+                        awdlCoexUcastRequestedLength = le16toh(sent->len);
+                    }
+                    awdlCoexUcastPeerCurrent = sameEpoch ? 1U : 0U;
+                    awdlCoexUcastRaw = le16toh(tx_resp->status.status);
+                    awdlCoexUcastRate = le32toh(tx_resp->initial_rate);
+                    awdlCoexUcastRetries = tx_resp->failure_frame;
+                    awdlCoexUcastAtUS = awdlUptimeUS();
+                    awdlCoexUcastGeneration = sc->sc_generation;
+                    if (!ok) {
+                        awdlCoexUcastFailRequestedRate = awdlCoexUcastRequestedRate;
+                        awdlCoexUcastFailRequestedFlags = awdlCoexUcastRequestedFlags;
+                        awdlCoexUcastFailRequestedLength = awdlCoexUcastRequestedLength;
+                        awdlCoexUcastFailPeerCurrent = awdlCoexUcastPeerCurrent;
+                        awdlCoexUcastFailRaw = awdlCoexUcastRaw;
+                        awdlCoexUcastFailRate = awdlCoexUcastRate;
+                        awdlCoexUcastFailRetries = awdlCoexUcastRetries;
+                        awdlCoexUcastFailAtUS = awdlCoexUcastAtUS;
+                        awdlCoexUcastFailGeneration = awdlCoexUcastGeneration;
+                    }
                     ++(ok ? awdlCoexUcastOK : awdlCoexUcastFailed);
                     ++(ok ? awdlCoexRateWindowOK : awdlCoexRateWindowFailed);
                     const uint32_t window = awdlCoexRateWindowOK + awdlCoexRateWindowFailed;
@@ -14269,7 +14365,7 @@ iwx_tx_fill_cmd(struct iwx_softc *sc, struct iwx_node *in,
         *flags |= IWX_TX_FLAGS_CMD_RATE;
         const uint8_t vhtCmdVer = iwx_lookup_cmd_ver(sc, IWX_LONG_GROUP, IWX_TX_CMD);
         const uint8_t bothAntennas = IWX_RATE_MCS_ANT_AB_MSK >> IWX_RATE_MCS_ANT_POS;
-        if (ridx == IWX_RATE_24M_INDEX && awdlCoexRateStep >= 4 && awdlCoexRateStep < nitems(kAwdlCoexRateMcs) &&
+        if (ridx == IWX_RATE_24M_INDEX && !awdlCoexSingle24 && awdlCoexRateStep >= 4 && awdlCoexRateStep < nitems(kAwdlCoexRateMcs) &&
             awdlCoexOwnWidth == 80 && vhtCmdVer > 8 && vhtCmdVer != IWX_FW_CMD_VER_UNKNOWN &&
             (iwx_fw_valid_tx_ant(sc) & bothAntennas) == bothAntennas) {
             // VHT, 80 MHz, two streams, as dedicated mode's fixed rate for its 80 MHz sends.
@@ -14278,9 +14374,9 @@ iwx_tx_fill_cmd(struct iwx_softc *sc, struct iwx_node *in,
             ++awdlCoexVhtFrames;
             return &iwx_rates[IWX_RATE_MCS_7_INDEX];
         }
-        if (ridx == IWX_RATE_24M_INDEX && awdlCoexRateStep >= 4)
+        if (ridx == IWX_RATE_24M_INDEX && !awdlCoexSingle24 && awdlCoexRateStep >= 4)
             awdlCoexRateStep = 3; // Not at 80 MHz any more, or no VHT command format: back to HT.
-        if (ridx == IWX_RATE_24M_INDEX && awdlCoexRateStep > 0 && awdlCoexRateStep < 4) {
+        if (ridx == IWX_RATE_24M_INDEX && !awdlCoexSingle24 && awdlCoexRateStep > 0 && awdlCoexRateStep < 4) {
             // A fixed HT rate, 20 MHz, one stream, long guard interval, as dedicated mode sends.
             const unsigned mcs = kAwdlCoexRateMcs[awdlCoexRateStep];
             const iwx_rate *htInfo = &iwx_rates[iwx_mcs2ridx[mcs]];
@@ -25571,6 +25667,8 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
         awdlCoexOrder = !PE_parse_boot_argn("-itlawdlcoexnoorder", &dummy, sizeof(dummy));
         awdlCoexAwSyncAssume = awdlCoexData && PE_parse_boot_argn("-itlawdlcoexawsync0", &dummy, sizeof(dummy));
         awdlCoexGate = !PE_parse_boot_argn("-itlawdlcoexnogate", &dummy, sizeof(dummy));
+        awdlReceiveReplyEnabled = awdlCoexData && PE_parse_boot_argn("-itlawdlrxreply", &dummy, sizeof(dummy));
+        awdlCoexSingle24 = awdlCoexData && itlAWDLFlag("-itlawdlcoexsingle24");
         awdlRxLoss = itlResFlag("-itlrxloss", kItlResDiag);
         awdlMcastAw = itlResFlag("-itlawdlmcastaw", kItlResWork);
         awdlMcastRepeat = awdlMcastAw && itlResFlag("-itlawdlmcastrepeat", kItlResWork);

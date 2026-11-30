@@ -1,5 +1,10 @@
 # AirDrop discovery research snapshot (2026-11-30)
 
+Release source overlay: this branch also includes the deployed Wi-Fi changes
+for the [tested Tahoe binary package](release-20261130.md). Statements below
+about unchanged Wi-Fi source describe the initial research snapshot (`e4844a6`),
+not this release overlay. The release is separate from the next-release PR port.
+
 Current follow-up: [closed completion groups](ack-groups.md). This refinement is
 compiled and host-tested but not yet hardware-validated; the hardware results
 below describe the first saved snapshot.
