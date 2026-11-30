@@ -1,6 +1,10 @@
 # Validation of this fork snapshot
 
-Run2026-11-30 from this branch; no EFI writes or new hardware installation.
+The table below records the initial saved snapshot (`e4844a6`) on2026-11-30.
+The completion-group follow-up is described in [ack-groups.md](ack-groups.md);
+its builds and host checks passed, and its first real boot has been verified.
+Actual concurrent-command group confirmation remains pending. The initial table
+does not identify the follow-up binary.
 
 | Check | Result |
 | --- | --- |
