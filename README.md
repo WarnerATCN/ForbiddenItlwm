@@ -1,3 +1,8 @@
+> **Fork research branch:** this branch preserves an experimental AirDrop discovery
+> candidate, including opt-in runtime receiver compatibility. It is not an
+> upstream-approved release or a claim of complete repair. See
+> [scope, hardware evidence and limitations](docs/experiments/discovery/README.md).
+
 <p align="center"><img src="docs/images/icon-512.png" alt="ForbiddenItlwm logo" width="180"></p>
 
 <h1 align="center">ForbiddenItlwm</h1>

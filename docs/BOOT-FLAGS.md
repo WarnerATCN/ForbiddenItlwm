@@ -152,3 +152,13 @@ Not needed for AirDrop. Listed so you know what they do if you find them in a gu
 - **`-itlawdlcoexlowlat`** is disabled in this build and ignored. On the AX211 the firmware rejected the low-latency command, and normal Wi-Fi went down with it.
 - **The dedicated-mode test flags:** `-itlawdlrx` and the flags that build on it (`-itlawdlqueue`, `-itlawdl6`, `-itlawdloneshot`, `-itlawdlsyncprobe` and the other train and probe flags, `-itlawdlch149`, `itlawdlcc=`). They put the card in monitor mode, so normal Wi-Fi is down. They are kept for development.
 - **Country overrides.** Nothing here changes the country's rules, and nothing should. (From 0.5.0 the driver uses channels the firmware marks passive once it has heard a network there; Linux does this only before a country is known. That needs no flag.) `itlwm_cc` only changes the code macOS displays. It doesn't open channel 149.
+
+## Fork discovery research snapshot
+
+`-btleadvpresenceorder` enables the experimental confirmed-RPA ordering policy.
+It is off by default and incompatible with the old withdrawal probe. It preserves
+original short-hash values and authentication bytes, but changes their order.
+The snapshot also includes opt-in exact-build sharingd runtime compatibility
+patches and historical diagnostics. See
+[discovery research status](experiments/discovery/README.md) before reviewing it
+for upstream: this fork snapshot is not an approved upstream PR.
