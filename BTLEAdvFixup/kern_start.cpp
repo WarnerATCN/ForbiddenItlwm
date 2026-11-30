@@ -221,11 +221,12 @@ static uint32_t presenceWritesPending{};
 static void publishPresenceOrder(){
     if(!presenceOrderRequested||!hciLock)return;
     IOLockLock(hciLock);const auto v=presenceOrderState.stats;const auto epoch=presenceOrderState.epoch;
-    const auto blocked=presenceOrderState.blocked;unsigned known=0,mapped=0;
-    for(const auto&p:presenceOrderState.sets){known+=p.addressKnown&&p.parametersKnown&&p.randomLegacy;mapped+=p.key<BTLEAdv::kPresenceOrderKeys;}
+    const auto blocked=presenceOrderState.blocked;unsigned known=0,mapped=0,unresolved=0,groups=0;
+    for(const auto&p:presenceOrderState.sets){known+=p.addressKnown&&p.parametersKnown&&p.randomLegacy;mapped+=p.key<BTLEAdv::kPresenceOrderKeys;unresolved+=p.pending;}
+    for(const auto&g:presenceOrderState.groups)groups+=g.active;
     IOLockUnlock(hciLock);
-    char text[1024];snprintf(text,sizeof(text),"v1 requested=%u enabled=%u epoch=%llu blocked=%u knownSets=%u mappedSets=%u plans=%llu mapped=%llu rewrittenIntents=%llu unchangedIntents=%llu noAddress=%llu unsupported=%llu noOrder=%llu capacity=%llu stale=%llu metadataResets=%llu acknowledged=%llu failed=%llu ambiguous=%llu invalid=%llu modifiedUSBCompleted=%llu modifiedUSBFailed=%llu resourceFailed=%llu extraCommands=0",
-        presenceOrderRequested?1U:0U,presenceOrderEnabled?1U:0U,epoch,unsigned(blocked),known,mapped,v.plans,v.mapped,v.rewritten,v.unchanged,v.noAddress,v.unsupported,v.noOrder,v.capacity,v.stale,v.resets,v.acknowledged,v.failed,v.ambiguous,v.invalid,v.USBCompleted,v.USBFailed,v.resourceFailed);
+    char text[1280];snprintf(text,sizeof(text),"v1 requested=%u enabled=%u epoch=%llu blocked=%u knownSets=%u mappedSets=%u unresolvedMetadata=%u unresolvedGroups=%u plans=%llu mapped=%llu rewrittenIntents=%llu unchangedIntents=%llu noAddress=%llu unsupported=%llu noOrder=%llu capacity=%llu stale=%llu metadataResets=%llu acknowledged=%llu failed=%llu ambiguous=%llu invalid=%llu modifiedUSBCompleted=%llu modifiedUSBFailed=%llu resourceFailed=%llu ackGroups=%llu ackGroupCommands=%llu ackGroupsRejected=%llu extraCommands=0",
+        presenceOrderRequested?1U:0U,presenceOrderEnabled?1U:0U,epoch,unsigned(blocked),known,mapped,unresolved,groups,v.plans,v.mapped,v.rewritten,v.unchanged,v.noAddress,v.unsupported,v.noOrder,v.capacity,v.stale,v.resets,v.acknowledged,v.failed,v.ambiguous,v.invalid,v.USBCompleted,v.USBFailed,v.resourceFailed,v.groupsConfirmed,v.groupCommandsConfirmed,v.groupsRejected);
     IORegistryEntry::getRegistryRoot()->setProperty("BTLEAdvPresenceOrder",text);
 }
 

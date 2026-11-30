@@ -11,9 +11,10 @@ constexpr size_t kPresenceOrderSets=32,kPresenceOrderKeys=64,kPresenceOrderPendi
 constexpr uint64_t kPresenceOrderRetainNs=120000000000ULL,kPresenceOrderAckNs=10000000000ULL;
 struct PresenceOrderKey {uint8_t address[6]{},order[8]{},multiset[8]{};uint32_t references{};uint64_t retireUntil{};bool used{};};
 struct PresenceOrderSet {uint8_t address[6]{},key{255};uint64_t generation{};uint16_t pending{};bool addressKnown{},parametersKnown{},randomLegacy{};};
-struct PresenceOrderPending {uint8_t bytes[28]{};uint16_t opcode{},length{};uint64_t serial{},at{};bool active{},ambiguous{};};
-struct PresenceOrderStats {uint64_t plans{},mapped{},rewritten{},unchanged{},noAddress{},unsupported{},noOrder{},capacity{},stale{},resets{},acknowledged{},failed{},ambiguous{},invalid{},USBCompleted{},USBFailed{},resourceFailed{};};
-struct PresenceOrderState {PresenceOrderSet sets[kPresenceOrderSets]{};PresenceOrderKey keys[kPresenceOrderKeys]{};PresenceOrderPending pending[kPresenceOrderPending]{};PresenceOrderStats stats{};uint64_t epoch{1},serial{};uint8_t blocked{};};
+struct PresenceOrderPending {uint8_t bytes[28]{};uint16_t opcode{},length{};uint64_t serial{},at{},generation{};bool active{},ambiguous{};};
+struct PresenceOrderGroup {uint32_t handles{};uint16_t members{},completed{};bool active{},valid{};};
+struct PresenceOrderStats {uint64_t plans{},mapped{},rewritten{},unchanged{},noAddress{},unsupported{},noOrder{},capacity{},stale{},resets{},acknowledged{},failed{},ambiguous{},invalid{},USBCompleted{},USBFailed{},resourceFailed{},groupsConfirmed{},groupCommandsConfirmed{},groupsRejected{};};
+struct PresenceOrderState {PresenceOrderSet sets[kPresenceOrderSets]{};PresenceOrderKey keys[kPresenceOrderKeys]{};PresenceOrderPending pending[kPresenceOrderPending]{};PresenceOrderGroup groups[2]{};PresenceOrderStats stats{};uint64_t epoch{1},serial{};uint8_t blocked{};};
 struct PresenceOrderPlan {uint8_t original[kPresenceOrderCommand]{},replacement[kPresenceOrderCommand]{},multiset[8]{};uint64_t epoch{},generation{};uint16_t length{},offset{};uint8_t handle{255};bool changed{};};
 enum class PresenceOrderFormat:uint8_t {Other,Unsupported,Standard};
 inline void presenceOrderMultiset(const uint8_t*bytes,uint8_t*out){
@@ -58,7 +59,7 @@ inline void releasePresenceOrder(PresenceOrderState&s,uint8_t handle,uint64_t no
 }
 inline void resetPresenceOrder(PresenceOrderState&s,uint64_t now){
     for(unsigned h=0;h<32;++h)releasePresenceOrder(s,uint8_t(h),now);
-    for(auto&p:s.sets)p={};for(auto&p:s.pending)p={};s.blocked=0;++s.epoch;++s.stats.resets;
+    for(auto&p:s.sets)p={};for(auto&p:s.pending)p={};for(auto&g:s.groups)g={};s.blocked=0;++s.epoch;++s.stats.resets;
 }
 inline uint8_t presenceOpcodeBit(uint16_t op){return op==0x2035?1:op==0x2036?2:op==0x203c?4:op==0x203d?8:0;}
 inline void invalidatePresenceMetadata(PresenceOrderState&s,uint16_t opcode,uint8_t h){
@@ -76,19 +77,28 @@ inline void notePresenceOrderCommand(PresenceOrderState&s,const uint8_t*b,size_t
     for(auto&p:s.pending){if(!p.active&&!slot)slot=&p;if(p.active&&p.opcode==op){p.ambiguous=true;duplicate=true;}}
     if(!slot){++s.stats.capacity;s.blocked|=presenceOpcodeBit(op);if(op!=0x203d)invalidatePresenceMetadata(s,op,b[3]);return;}
     *slot={};slot->active=true;slot->opcode=op;slot->length=uint16_t(n);slot->serial=++s.serial;slot->at=now;slot->ambiguous=duplicate;memcpy(slot->bytes,b,n);
-    if(op!=0x203d)++s.sets[b[3]].pending;
+    if(op!=0x203d){slot->generation=s.sets[b[3]].generation;++s.sets[b[3]].pending;}
     if(duplicate)++s.stats.ambiguous;
+    // Different sets commute, but an opcode-only event cannot identify one
+    // member. Retain the entire group until every real completion is available.
+    if(duplicate&&(op==0x2035||op==0x2036)){
+        auto&g=s.groups[op==0x2035?0:1];
+        if(!g.active){
+            g={};g.active=true;g.valid=true;
+            for(const auto&p:s.pending)if(p.active&&p.opcode==op){
+                ++g.members;const uint32_t bit=uint32_t(1)<<p.bytes[3];
+                if(g.handles&bit)g.valid=false;g.handles|=bit;
+            }
+        }else{
+            // Once results have begun, a new member could be racing those
+            // results. Refuse the whole group rather than guessing attribution.
+            if(g.completed)g.valid=false;++g.members;
+            const uint32_t bit=uint32_t(1)<<b[3];if(g.handles&bit)g.valid=false;g.handles|=bit;
+        }
+    }
 }
-inline void acknowledgePresenceOrder(PresenceOrderState&s,uint16_t opcode,uint8_t status,bool complete,uint64_t now){
-    if(!presenceOpcodeBit(opcode))return;
-    PresenceOrderPending*oldest=nullptr;unsigned matches=0;
-    for(auto&p:s.pending)if(p.active&&p.opcode==opcode){++matches;if(!oldest||p.serial<oldest->serial)oldest=&p;}
-    if(!oldest){++s.stats.invalid;s.blocked|=presenceOpcodeBit(opcode);return;}
-    const auto p=*oldest;oldest->active=false;
-    if(opcode!=0x203d&&s.sets[p.bytes[3]].pending)--s.sets[p.bytes[3]].pending;
-    const bool valid=complete&&status==0&&matches==1&&!p.ambiguous&&now>=p.at&&now-p.at<=kPresenceOrderAckNs&&!(s.blocked&presenceOpcodeBit(opcode));
-    if(!valid){++s.stats.failed;if(opcode!=0x203d)invalidatePresenceMetadata(s,opcode,p.bytes[3]);if(now<p.at||now-p.at>kPresenceOrderAckNs)s.blocked|=presenceOpcodeBit(opcode);return;}
-    ++s.stats.acknowledged;
+inline void applyPresenceOrderMetadata(PresenceOrderState&s,const PresenceOrderPending&p,uint64_t now){
+    const auto opcode=p.opcode;
     if(opcode==0x203d){
         for(const auto&other:s.pending)if(other.active)s.blocked=15;
         for(unsigned h=0;h<32;++h){const auto generation=s.sets[h].generation;releasePresenceOrder(s,uint8_t(h),now);s.sets[h]={};s.sets[h].generation=generation+1;}return;
@@ -108,6 +118,42 @@ inline void acknowledgePresenceOrder(PresenceOrderState&s,uint16_t opcode,uint8_
         for(const auto&other:s.pending)if(other.active&&other.length>=4&&other.bytes[3]==h)s.blocked=15;
         const auto generation=v.generation;releasePresenceOrder(s,h,now);v={};v.generation=generation+1;
     }
+}
+inline void acknowledgePresenceOrder(PresenceOrderState&s,uint16_t opcode,uint8_t status,bool complete,uint64_t now){
+    if(!presenceOpcodeBit(opcode))return;
+    if(opcode==0x2035||opcode==0x2036){
+        auto&g=s.groups[opcode==0x2035?0:1];
+        if(g.active){
+            ++g.completed;if(!complete||status!=0)g.valid=false;
+            if(g.completed<g.members)return;
+            bool valid=g.valid&&g.completed==g.members&&!(s.blocked&presenceOpcodeBit(opcode));unsigned members=0;
+            for(const auto&p:s.pending)if(p.active&&p.opcode==opcode){
+                ++members;if(p.generation!=s.sets[p.bytes[3]].generation)valid=false;
+                if(now<p.at||now-p.at>kPresenceOrderAckNs){valid=false;s.blocked|=presenceOpcodeBit(opcode);}
+            }
+            valid=valid&&members==g.members;
+            if(valid){++s.stats.groupsConfirmed;s.stats.groupCommandsConfirmed+=members;s.stats.acknowledged+=members;}
+            else{++s.stats.groupsRejected;s.stats.failed+=members;}
+            // No event is assigned to a handle. ALL successful results prove
+            // ALL distinct-handle effects, regardless of their completion order.
+            for(auto&pending:s.pending)if(pending.active&&pending.opcode==opcode){
+                const auto p=pending;pending.active=false;
+                if(s.sets[p.bytes[3]].pending)--s.sets[p.bytes[3]].pending;
+                if(valid)applyPresenceOrderMetadata(s,p,now);
+                else invalidatePresenceMetadata(s,opcode,p.bytes[3]);
+            }
+            g={};return;
+        }
+    }
+    PresenceOrderPending*oldest=nullptr;unsigned matches=0;
+    for(auto&p:s.pending)if(p.active&&p.opcode==opcode){++matches;if(!oldest||p.serial<oldest->serial)oldest=&p;}
+    if(!oldest){++s.stats.invalid;s.blocked|=presenceOpcodeBit(opcode);return;}
+    const auto p=*oldest;oldest->active=false;
+    if(opcode!=0x203d&&s.sets[p.bytes[3]].pending)--s.sets[p.bytes[3]].pending;
+    const bool valid=complete&&status==0&&matches==1&&!p.ambiguous&&now>=p.at&&now-p.at<=kPresenceOrderAckNs&&!(s.blocked&presenceOpcodeBit(opcode));
+    if(!valid){++s.stats.failed;if(opcode!=0x203d)invalidatePresenceMetadata(s,opcode,p.bytes[3]);if(now<p.at||now-p.at>kPresenceOrderAckNs)s.blocked|=presenceOpcodeBit(opcode);return;}
+    ++s.stats.acknowledged;
+    applyPresenceOrderMetadata(s,p,now);
 }
 inline void notePresenceOrderEvents(PresenceOrderState&s,const uint8_t*b,size_t n,uint64_t now){
     if(!b||n>512){++s.stats.invalid;return;}

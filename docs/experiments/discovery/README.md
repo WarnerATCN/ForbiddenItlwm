@@ -1,5 +1,9 @@
 # AirDrop discovery research snapshot (2026-11-30)
 
+Current follow-up: [closed completion groups](ack-groups.md). This refinement is
+compiled and host-tested but not yet hardware-validated; the hardware results
+below describe the first saved snapshot.
+
 This fork branch preserves the Bluetooth candidate tested on hardware. It is an
 experimental research snapshot, not an upstream-ready PR or a claim that every
 intermittent discovery failure is repaired. The baseline is upstream commit
