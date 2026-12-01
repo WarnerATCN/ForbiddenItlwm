@@ -32,6 +32,9 @@ int main(){
   assert(x.puts==(x.gets&&!x.noVnode?1U:0U));if(test<6||test==11)assert(!x.mapQueries&&!x.reads);
   auto text=status();assert(text.find("enabled=0")!=std::string::npos&&text.find("privateWrites=0")!=std::string::npos);
  }
+ // Real boot ordering: kern.osversion is empty at the early patcher callback.
+ // No map access while unset or after it resolves to an unsupported build.
+ for(unsigned supported=0;supported<2;++supported){Model x;reset(x);asked=true;osBuild[0]=0;route();assert(receiverHookReady&&status().find("awaiting_os_build")!=std::string::npos);auto before=x.image;patchedReceiverQos(&x,nullptr);unchanged(before);assert(!x.mapQueries&&!x.reads&&status().find("unsupported_os_build")!=std::string::npos);strcpy(osBuild,supported?"25G342":"25G343");patchedReceiverQos(&x,nullptr);if(supported)assert(receiverCounters.installed==1&&receiverCounters.active&&x.writes==2);else{unchanged(before);assert(!x.mapQueries&&!x.reads);}}
  Model good;reset(good);asked=true;route();auto original=good.file;patchedReceiverQos(&good,nullptr);assert(receiverCounters.installed==1&&receiverCounters.active&&good.writes==2&&good.pa==5&&good.pb==5&&good.file==original);auto after=good.image;unsigned writes=good.writes;patchedReceiverQos(&good,nullptr);assert(receiverCounters.already==1&&good.writes==writes&&good.image==after&&good.puts==2);assert(status().find("already_installed")!=std::string::npos);
  Model allocation;reset(allocation);asked=true;route();scratchFail=true;patchedReceiverQos(&allocation,nullptr);assert(!allocation.writes&&!allocation.protects&&!scratchLive&&status().find("scratch_unavailable")!=std::string::npos);
  Model refused;reset(refused);asked=true;route();refused.protectFail=true;patchedReceiverQos(&refused,nullptr);assert(!refused.writes&&!signals&&!receiverCounters.active&&status().find("private_protection_refused")!=std::string::npos);

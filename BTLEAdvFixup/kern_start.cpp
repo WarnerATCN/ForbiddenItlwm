@@ -303,7 +303,11 @@ static void routeReceiverIdentity(KernelPatcher &patcher) {
     patcher.clearError();
     receiverOSBuild = reinterpret_cast<const char *>(patcher.solveSymbol(KernelPatcher::KernelID, "_osversion"));
     if (!receiverOSBuild) { patcher.clearError(); receiverStatus("missing_os_build_symbol"); return; }
-    if (!BTLEAdv::receiverOSBuildKnown(receiverOSBuild)) {
+    // launchd sets kern.osversion after Lilu's early patcher callback. An empty
+    // build is pending, not unsupported. Route startup observation, but the
+    // exact-build gate in patchedReceiverQos still precedes every map access.
+    const bool buildPending = receiverOSBuild[0] == '\0';
+    if (!buildPending && !BTLEAdv::receiverOSBuildKnown(receiverOSBuild)) {
         patcher.clearError(); receiverStatus("unsupported_os_build"); return;
     }
     // Resolve only inside the opt-in, supported-build path. Missing private APIs
@@ -330,7 +334,7 @@ static void routeReceiverIdentity(KernelPatcher &patcher) {
     const bool routed = patcher.routeMultipleLong(KernelPatcher::KernelID, &request, 1);
     patcher.clearError();
     IOLockLock(receiverInstallLock); receiverHookReady = routed; IOLockUnlock(receiverInstallLock);
-    receiverStatus(routed ? "awaiting_process" : "startup_hook_failed");
+    receiverStatus(routed ? (buildPending ? "awaiting_os_build" : "awaiting_process") : "startup_hook_failed");
 #endif
 }
 
