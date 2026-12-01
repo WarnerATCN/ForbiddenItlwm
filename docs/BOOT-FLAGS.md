@@ -152,3 +152,17 @@ Not needed for AirDrop. Listed so you know what they do if you find them in a gu
 - **`-itlawdlcoexlowlat`** is disabled in this build and ignored. On the AX211 the firmware rejected the low-latency command, and normal Wi-Fi went down with it.
 - **The dedicated-mode test flags:** `-itlawdlrx` and the flags that build on it (`-itlawdlqueue`, `-itlawdl6`, `-itlawdloneshot`, `-itlawdlsyncprobe` and the other train and probe flags, `-itlawdlch149`, `itlawdlcc=`). They put the card in monitor mode, so normal Wi-Fi is down. They are kept for development.
 - **Country overrides.** Nothing here changes the country's rules, and nothing should. (From 0.5.0 the driver uses channels the firmware marks passive once it has heard a network there; Linux does this only before a country is known. That needs no flag.) `itlwm_cc` only changes the code macOS displays. It doesn't open channel 149.
+
+
+### Experimental Bluetooth advertiser identity overlap
+
+`-btleadvpresenceorder` (requires the usual `-btleadv`) keeps a stable order of
+four original short hashes within a confirmed random advertising address and
+uses a distinct permutation for overlapping addresses. It preserves the original
+hash multiset and every authentication/header byte. It adds no HCI command,
+scanner or user-service patch. It is off by default; without this flag the
+existing request and event paths remain in use. The policy supports only its
+recognized complete legacy AirDrop format and confirmed controller metadata;
+unknown layouts, equal hashes or permutation exhaustion remain unchanged.
+`BTLEAdvPresenceOrder` reports readiness and numerical metadata/USB counters.
+Counters are not proof of over-the-air transmission or repaired discovery.
