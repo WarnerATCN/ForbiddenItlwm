@@ -164,4 +164,12 @@ a=s.index('iwx_rx_mpdu_mq(struct');b=s.index("\nvoid ItlIwx::",a);assert hashlib
 # check and the hand-off are unchanged).
 # -itlscandiag: each beacon and probe response heard while macOS's scan runs is counted by channel and by the
 # name asked for (added lines only; every receive check and the hand-off are unchanged).
-a=s.index('iwx_rx_frame(struct');b=s.index("\nvoid ItlIwx::",a);assert hashlib.sha256(s[a:b].encode()).hexdigest()=='7fa8677aefe445343581d88970d5678df643bf1b544de4ee3d2f4e4690282609'
+# -itlpeercache: unicast data from a known peer to the Mac's own address also records its time on the peer slot
+# (dataRxUS), for IO80211's per-peer activity time (one added statement; every receive check and the hand-off are
+# unchanged).
+# -itlpeercache, first contact: the same unicast data also records its time on the peer's heard entry
+# (awdlCoexPeerData), so a peer without a station is cached too (two added lines; every receive check and the
+# hand-off are unchanged).
+# -itlawdlframedump: the heard-frame ring is reached through the allocated store (awdlFrameDumpStore->rx), made
+# only with the flag (one line changed; every receive check and the hand-off are unchanged).
+a=s.index('iwx_rx_frame(struct');b=s.index("\nvoid ItlIwx::",a);assert hashlib.sha256(s[a:b].encode()).hexdigest()=='add62d4263f1ef8b4638d883fc273efa148ab4cdda6c994a101462aadafa674f'

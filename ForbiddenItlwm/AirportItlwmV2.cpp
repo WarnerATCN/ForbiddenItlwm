@@ -374,11 +374,12 @@ IOReturn ItlAWDLInterface::setAWDL_PEER_TRAFFIC_REGISTRATION(apple80211_awdl_pee
 // cached (_currentPeerCacheSize, the "CPC"/"Cached peer count" in its log) for an add; with
 // the old "unsupported" answer the count stays 0 and the AWDL schedule keeps choosing the
 // No-Cached-Peers states. The request is a 464-byte buffer IO80211 allocates: version at +0,
-// opcode at +4 (0 add, 2 delete; 1 and 3 are firmware indications going the other way),
+// opcode at +4 (0 add, 6 update, 2 delete; 1 and 3 are firmware indications going the other way),
 // peer address at +8. Intel firmware has no such cache, so the driver acknowledges and, as the chip
 // does, answers with the indication (AWDLPeerCache.hpp, posted from runPeerCache): IO80211 lowers the count
 // only on the delete indication. (An earlier note here said it couldn't reach IO80211 on awdl0; the 26.7.2
 // AWDL peer manager passes event 0x33 on while AWDL is on.)
+extern void itlAWDLPeerCacheChanged(uint32_t opcode, const uint8_t *mac);
 IOReturn ItlAWDLInterface::setPEER_CACHE_CONTROL(apple80211_peer_cache_control *data)
 {
     if (!nativeState.accept || !peerCacheAccept) {
@@ -392,7 +393,8 @@ IOReturn ItlAWDLInterface::setPEER_CACHE_CONTROL(apple80211_peer_cache_control *
     memcpy(&version, raw, sizeof(version));
     memcpy(&opcode, raw + 4, sizeof(opcode));
     IOReturn result = kIOReturnSuccess;
-    if (opcode != 0 && opcode != 2) {
+    if (opcode != ItlAWDL::PeerCacheRequests::kOpAdd && opcode != ItlAWDL::PeerCacheRequests::kOpUpdate &&
+        opcode != ItlAWDL::PeerCacheRequests::kOpDelete) {
         peerCacheOther++;
         result = kIOReturnUnsupported;
     } else if (!peerCache.requested(opcode, version, raw + 8)) {
@@ -400,11 +402,16 @@ IOReturn ItlAWDLInterface::setPEER_CACHE_CONTROL(apple80211_peer_cache_control *
         // an add that would never be confirmed (counted as lost).
         peerCacheRefused++;
         result = kIOReturnNoResources;
-    } else if (opcode == 0) {
+    } else if (opcode == ItlAWDL::PeerCacheRequests::kOpAdd) {
         peerCacheAdds++;
+    } else if (opcode == ItlAWDL::PeerCacheRequests::kOpUpdate) {
+        peerCacheUpdates++;
     } else {
         peerCacheDeletes++;
     }
+    // The stations follow macOS's cache (AWDLCacheStations.hpp), for each request it accepted.
+    if (result == kIOReturnSuccess)
+        itlAWDLPeerCacheChanged(opcode, raw + 8);
     peerCacheLastOp = opcode;
     peerCacheLastVersion = version;
     peerCacheLastPeer[0] = raw[12];
@@ -418,17 +425,42 @@ IOReturn ItlAWDLInterface::setPEER_CACHE_CONTROL(apple80211_peer_cache_control *
 void ItlAWDLInterface::publishPeerCache()
 {
     char text[256];
-    snprintf(text, sizeof(text), "adds %u deletes %u other %u refused %u; last op %u ver %u peer ..:%02x:%02x; "
-             "asked %u already cached %u, indications posted %u lost %u%s",
-             peerCacheAdds, peerCacheDeletes, peerCacheOther, peerCacheRefused, peerCacheLastOp, peerCacheLastVersion,
+    snprintf(text, sizeof(text), "adds %u updates %u deletes %u other %u refused %u; last op %u ver %u peer ..:%02x:%02x; "
+             "asked %u already cached %u, indications posted %u lost %u; activity rx %u tx %u%s",
+             peerCacheAdds, peerCacheUpdates, peerCacheDeletes, peerCacheOther, peerCacheRefused, peerCacheLastOp, peerCacheLastVersion,
              peerCacheLastPeer[0], peerCacheLastPeer[1], peerCache.asks, peerCache.alreadyCached, peerCache.posted,
-             peerCache.dropped, peerCacheAsk ? "" : " (not asking: -itlnopeercachereq)");
+             peerCache.dropped, peerCache.rxGiven, peerCache.txGiven,
+             peerCacheAsk ? "" : " (not asking: -itlnopeercachereq)");
     setProperty("ITLAWDLPeerCache", text);
+}
+
+// How many peers IO80211 may keep in its peer cache for this card (IO80211P2PDataPathManager::configureP2PPeerCacheSize).
+// Broadcom answers its firmware's awdl_maxpeers; here it's the peers that get their own firmware station, at most 8
+// (itlAWDLPeerCacheMaximum). Refused like the cache control itself while AWDL isn't accepted, which leaves IO80211's
+// default of 8.
+extern unsigned itlAWDLPeerCacheMaximum();
+IOReturn ItlAWDLInterface::getPEER_CACHE_MAXIMUM_SIZE(apple80211_peer_cache_maximum_size *data)
+{
+    if (!nativeState.accept || !peerCacheAccept)
+        return unsupported("getPEER_CACHE_MAXIMUM_SIZE");
+    if (!data)
+        return kIOReturnBadArgument;
+    data->version = APPLE80211_VERSION;
+    data->max_peers = itlAWDLPeerCacheMaximum();
+    return kIOReturnSuccess;
 }
 
 // AWDLPeerCache.hpp. The indications first, so an add IO80211 sent last time is completed before the next ask.
 // APPLE80211_M_PEER_CACHE_CONTROL is message 51 (0x33), not named in our headers.
-extern unsigned itlAWDLDataPeers(uint8_t (*out)[6], unsigned max, uint64_t withinUS);
+extern unsigned itlAWDLDataPeers(ItlAWDL::DataPeer *out, unsigned max, uint64_t withinUS, uint64_t *nowUS);
+// IO80211's own exports (14.8.3 to the darwin 27 betas): the peer manager's lookup by address (no reference taken,
+// as IO80211's callers use it) and the two per-peer times its data path sets on every packet, in mach absolute time.
+extern "C" void *itlPeerManagerFindPeer(void *peerManager, const uint8_t *address)
+    __asm__("__ZN18IO80211PeerManager8findPeerEPh");
+extern "C" void itlPeerSetLastRxUnicast(void *peer, unsigned long long when)
+    __asm__("__ZN11IO80211Peer28setLastRxUnicastLinkActivityEy");
+extern "C" void itlPeerSetLastQueuePacket(void *peer, unsigned long long when)
+    __asm__("__ZN11IO80211Peer18setLastQueuePacketEy");
 void ItlAWDLInterface::runPeerCache()
 {
     if (!nativeState.accept || !peerCacheAccept)
@@ -443,16 +475,46 @@ void ItlAWDLInterface::runPeerCache()
         changed = true;
     }
     if (peerCacheAsk) {
-        uint8_t peers[ItlAWDL::PeerCacheRequests::kPeers][6];
+        ItlAWDL::DataPeer peers[ItlAWDL::PeerCacheRequests::kPeers];
         uint8_t due[ItlAWDL::PeerCacheRequests::kPeers][6];
-        const unsigned n = itlAWDLDataPeers(peers, ItlAWDL::PeerCacheRequests::kPeers, 2000000);
-        const unsigned d = peerCache.due(peers, n, itlAWDLUptimeUS(), due, ItlAWDL::PeerCacheRequests::kPeers);
+        uint64_t nowUS = 0;
+        const unsigned n = itlAWDLDataPeers(peers, ItlAWDL::PeerCacheRequests::kPeers, 2000000, &nowUS);
+        const unsigned d = peerCache.due(peers, n, nowUS, due, ItlAWDL::PeerCacheRequests::kPeers);
         for (unsigned i = 0; i < d; ++i) {
             // IO80211VirtualInterface::cachePeer: addPeerToFWCache with IO80211's own checks; the second argument
             // comes back 1 when the peer was cached already.
             unsigned int already = 0;
             cachePeer(reinterpret_cast<ether_addr *>(due[i]), &already);
             peerCache.answered(due[i], already);
+            changed = true;
+        }
+        // The data path's per-peer times, so IO80211 doesn't uncache a peer data still flows with. Only through the
+        // peer manager getPeerManager() returns when it is IO80211AWDLPeerManager (as itlReportAWDLData checks), and
+        // like it only on the verified builds (or with -itlawdlanybuild), where IO80211's uncaching rule was checked.
+        void *pm = n && (itlAWDLBuildVerified() || itlAWDLBuildForced())
+                       ? itlSkywalkGetPeerManager(static_cast<IO80211SkywalkInterface *>(this)) : nullptr;
+        if (pm && (reinterpret_cast<uintptr_t>(pm) < 0xffffff8000000000ULL ||
+                   *reinterpret_cast<const uintptr_t *>(pm) !=
+                       reinterpret_cast<uintptr_t>(itlNativeAWDLPeerManagerVtable + 2)))
+            pm = nullptr;
+        for (unsigned i = 0; pm && i < n; ++i) {
+            // Looked up first: a time counts as given only once IO80211 has the peer to give it to.
+            void *peer = itlPeerManagerFindPeer(pm, peers[i].addr);
+            if (!peer)
+                continue;
+            uint64_t rxUS = 0, txUS = 0;
+            if (!peerCache.activity(peers[i], &rxUS, &txUS))
+                continue;
+            // Driver uptime is clock_get_uptime's, the same clock as mach_absolute_time.
+            uint64_t abs = 0;
+            if (rxUS) {
+                nanoseconds_to_absolutetime(rxUS * 1000, &abs);
+                itlPeerSetLastRxUnicast(peer, abs);
+            }
+            if (txUS) {
+                nanoseconds_to_absolutetime(txUS * 1000, &abs);
+                itlPeerSetLastQueuePacket(peer, abs);
+            }
             changed = true;
         }
     }
@@ -3046,6 +3108,15 @@ bool AirportItlwm::startDriver(IOService *provider)
     return true;
 }
 
+// #130: on restart or shut down macOS doesn't power the card off first, so the network was never told the Mac left.
+// Apple's driver disconnects here; the HAL sends a deauthentication when connected.
+void AirportItlwm::systemWillShutdown(IOOptionBits specifier)
+{
+    if (fHalService && (specifier == kIOMessageSystemWillRestart || specifier == kIOMessageSystemWillPowerOff))
+        fHalService->leaveNetwork();
+    super::systemWillShutdown(specifier);
+}
+
 void AirportItlwm::stop(IOService *provider)
 {
 #if defined(ITL_AWDL_NATIVE)
@@ -3464,6 +3535,14 @@ IOReturn AirportItlwm::setHardwareAddress(const void *addrP, UInt32 addrBytes)
     if_setlladdr(&fHalService->get80211Controller()->ic_ac.ac_if, (const UInt8 *)addrP);
 #ifdef AIRPORT_WCL
     if (ic->ic_if.if_flags & IFF_RUNNING) {
+        // A real Mac's driver applies a new address with firmware commands and never reloads the firmware for it
+        // (AppleBCMWLANBGScanAdapter::generateAndApplyNewPrivateMACForScans, called from powerOn). The reload left
+        // macOS refusing scans for about 60 s after boot on some Macs (#130). Apply it in place where the HAL can
+        // (no station set up); restart the firmware only where it can't.
+        const IOReturn applied = fHalService->applyMacAddress();
+        itlWCLTrace('m', 1, uint32_t(applied), 0);
+        if (applied == kIOReturnSuccess)
+            return kIOReturnSuccess;
         ic->ic_wcl_mac_reconfig = true;
 #else
     if (fHalService->get80211Controller()->ic_state > IEEE80211_S_INIT) {
@@ -3608,6 +3687,11 @@ getCARD_CAPABILITIES(OSObject *object,
     cd->capabilities[2] = (1 << (APPLE80211_CAP_WME - 16)) |
         (1 << (APPLE80211_CAP_SHORT_GI_40MHZ - 16)) |
         (1 << (APPLE80211_CAP_SHORT_GI_20MHZ - 16));
+    // IO80211's Apple80211Scan checks byte 9 bit 1 to send SCAN_SSID_LIST
+    // requests (used by airportd for Instant Hotspot) via the unified
+    // APPLE80211_IOC_SCAN_REQ (0x0a) path that WCL's IO80211ScanManager
+    // handles, instead of legacy SCAN_REQ_MULTIPLE (0x56, EOPNOTSUPP on WCL).
+    cd->capabilities[9] |= 0x02;
     // Tahoe WCLDeviceConfiguration::isHeSupported reads byte 17, bit 7.
     // WCL uses this capability together with the BSS HE IE for PHY reporting.
     if (caps & IEEE80211_C_HE)
@@ -3702,15 +3786,25 @@ getCOUNTRY_CODE(OSObject *object,
         return kIOReturnError;
     cd->version = APPLE80211_VERSION;
     memset(user_override_cc, 0, sizeof(user_override_cc));
-    PE_parse_boot_argn("itlwm_cc", user_override_cc, 3);
+    if (PE_parse_boot_argn("itlwm_cc", user_override_cc, 3)) {
+        for (int i = 0; i < 2; ++i) {
+            if (user_override_cc[i] >= 'a' && user_override_cc[i] <= 'z')
+                user_override_cc[i] -= 'a' - 'A';
+        }
+    }
     /* user_override_cc > firmware_cc > geo_location_cc */
     strncpy((char*)cd->cc, user_override_cc[0] ? user_override_cc : ((cc_fw[0] == 'Z' && cc_fw[1] == 'Z' && geo_location_cc[0]) ? geo_location_cc : cc_fw), sizeof(cd->cc));
     return kIOReturnSuccess;
 }
 
+extern void itlMccNoteMacOSCountry(const char *country);
+
 IOReturn AirportItlwm::
 setCOUNTRY_CODE(OSObject *object, struct apple80211_country_code_data *data)
 {
+    if (!data || data->version > APPLE80211_VERSION)
+        return kIOReturnBadArgument;
+    itlMccNoteMacOSCountry(reinterpret_cast<const char *>(data->cc));
 #ifdef AIRPORT_WCL
     if (!data)
         return kIOReturnBadArgument;

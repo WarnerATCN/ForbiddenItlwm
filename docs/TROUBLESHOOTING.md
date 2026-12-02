@@ -139,6 +139,16 @@ A high `ITLAWDLCoexBaOtherPeer` means another device holds slot 0. Update to 0.7
 
 The two devices can also use different AirDrop channels, for example the iPhone 44 and an iPad 149 (`ITLAWDLCoexPeer5GHz` shows the last device heard). The listener is on one 5 GHz channel at a time, so the device on the other channel reaches the Mac only in its few slots there ([#45](https://github.com/retropineaple/ForbiddenItlwm/issues/45)). From 0.7.0-alpha.4, `itlawdlsched=1` follows both: when macOS's plan names a second channel, the listener visits it in those slots, and `ITLAWDLSchedSecond` shows the visits. This is experimental and was tested here only with a simulated second channel. It can only use a channel the card's firmware lets the Mac send on.
 
+## AirDrop works only with the VPN or proxy app closed
+
+VPN and proxy apps with a TUN mode (Clash Verge and other mihomo-based apps, for example) can route AirDrop's link-local traffic into their tunnel, so devices show up but transfers fail and `sharingd` logs connections on `awdl0` reset by peer ([#114](https://github.com/retropineaple/ForbiddenItlwm/issues/114)). A real Mac does the same with these apps. Quit the app once to confirm. To keep it running, exclude link-local addresses from the tunnel, for mihomo in the `tun` section of the profile:
+```yaml
+tun:
+  route-exclude-address:
+    - fe80::/10
+```
+Other VPN apps usually have a similar option, often called excluded routes, bypass or split tunnelling.
+
 ## Universal Clipboard or Handoff from the Mac stops working
 
 Close any AirDrop window in Finder and any AirDrop share sheet. The Intel Bluetooth controller has one legacy advertising set, and while AirDrop is browsing, macOS gives it to AirDrop instead of the clipboard (#65). To check, `/usr/bin/log show --last 5m --predicate 'process == "bluetoothd" AND eventMessage CONTAINS "current advertisers"'` should list type 12 while you copy.
@@ -178,6 +188,8 @@ ioreg -l -w0 | grep -E '"BTLEAdv(VerifyHook|VerifyLookup|VerifyLookupMatch)"'
 ```
 
 `BTLEAdvVerifyLookup` is 1 when the early lookup found it, and `BTLEAdvVerifyHook` is 1 when the hook is in place. With `keepsyms=1`, `BTLEAdvVerifyLookupMatch` is 1 when Lilu's own lookup gives the same address. `BTLEAdvVerifyHook` 3 means the early lookup failed and, without `keepsyms=1`, the hook was left out rather than risk the crash.
+
+**BTLEAdvFixup 0.9.9 with another plugin that hooks the same APFS function** ([#121](https://github.com/retropineaple/ForbiddenItlwm/issues/121), for example a NootedRed fork). The panic says `trying to use long jump on top of slotted jump, please use routeMultipleLong`, and it happens only when the other plugin loads before BTLEAdvFixup. Move BTLEAdvFixup above that plugin in `Kernel > Add`, or use BTLEAdvFixup 0.9.8. From BTLEAdvFixup 0.9.10, with `keepsyms=1` the two hooks share the function in either order. Without `keepsyms=1`, BTLEAdvFixup leaves its hook out (`BTLEAdvVerifyHook` 4) instead of panicking. From 0.9.11 it also leaves it out, with `keepsyms=1` too, when the other plugin's hook is a kind Lilu can't share (`BTLEAdvVerifyHook` 5).
 
 If it still panics, add `-btleadvnoapfs` to boot-args (keep `-btleadv`): BTLEAdvFixup then skips that hook, and all its patches still apply. The cost is the crash in the section above: after a day or two of uptime, `bluetoothd` can crash and Bluetooth stays off until you restart. `BTLEAdvVerifyHook` is 2 with the flag. Please post the new panic in #121.
 
