@@ -123,10 +123,19 @@ import hashlib
 # itlsecondvar 1 notes when the follower's last session ended (awdlSchedSpEndedUS, one added line).
 # -itlslotdiag: the session-protection handler also records each plan run's planned and confirmed window and the
 # receive filter/station state at its start and end (added lines only; the session bookkeeping is unchanged).
-a=s.index('iwx_rx_pkt(struct');b=s.index("\nvoid ItlIwx::",a);assert hashlib.sha256(s[a:b].encode()).hexdigest()=='6413a7f4d3d4d89b364bdbf0b3f51bcb429c399311c0b2ffa00078a18c977589'
+# Sonoma's native scan dispatch now owns terminal notifications by UID. It is tested
+# by native_scan_notifications.py. Removing just those non-WCL blocks must leave
+# the WCL receive dispatcher exactly unchanged.
+import re
+a=s.index('iwx_rx_pkt(struct');b=s.index("\nvoid ItlIwx::",a)
+wcl_dispatch=re.sub(r'#ifndef AIRPORT_WCL\n.*?#endif\n','',s[a:b],flags=re.S)
+assert hashlib.sha256(wcl_dispatch.encode()).hexdigest()=='6413a7f4d3d4d89b364bdbf0b3f51bcb429c399311c0b2ffa00078a18c977589'
 # iwx_rx_mpdu_mq: the next release adds only a read-only per-antenna signal tap (ITLAWDLChainRssi) after the RSSI,
 # and a read-only count of A-MSDU subframes with AWDL's BSSID inside the existing A-MSDU branch (ITLAWDLAmsduRx).
-a=s.index('iwx_rx_mpdu_mq(struct');b=s.index("\nvoid ItlIwx::",a);assert hashlib.sha256(s[a:b].encode()).hexdigest()=='7639048af6c0864698f341a5a8bce663ea86802dca8ac8dea490a3f12f7fa545'
+# -itlrxdiag adds read-only counts of the frames already dropped as too short or failing hardware decryption.
+# The promiscuous listener's encrypted and too-short frames are dropped before those checks count them, with the
+# same rule as iwx_rx_frame's receive isolation (awdlCoexListenerFrame, tests/awdl_scan_visibility.py).
+a=s.index('iwx_rx_mpdu_mq(struct');b=s.index("\nvoid ItlIwx::",a);assert hashlib.sha256(s[a:b].encode()).hexdigest()=='72cba63050902e8156a4d30627a06972e2173b1b619795488176572efa358c05'
 # iwx_rx_frame: 0.6.0 adds only the phone's 5 GHz channel tracking from its TLV 18 sequence (PR #21). The AWDL
 # scheduler adds, each behind its own flag: frame counts while the follower runs (-itlschedsp); each peer's election v2
 # and sync TLV for the election (-itlschedclock), with the frame's RSSI, band and version (-itlschedelecrssi,
@@ -172,4 +181,6 @@ a=s.index('iwx_rx_mpdu_mq(struct');b=s.index("\nvoid ItlIwx::",a);assert hashlib
 # hand-off are unchanged).
 # -itlawdlframedump: the heard-frame ring is reached through the allocated store (awdlFrameDumpStore->rx), made
 # only with the flag (one line changed; every receive check and the hand-off are unchanged).
-a=s.index('iwx_rx_frame(struct');b=s.index("\nvoid ItlIwx::",a);assert hashlib.sha256(s[a:b].encode()).hexdigest()=='add62d4263f1ef8b4638d883fc273efa148ab4cdda6c994a101462aadafa674f'
+# The receive isolation's listener test moves into awdlCoexListenerFrame, shared with iwx_rx_mpdu_mq (same rule;
+# tests/awdl_scan_visibility.py runs it).
+a=s.index('iwx_rx_frame(struct');b=s.index("\nvoid ItlIwx::",a);assert hashlib.sha256(s[a:b].encode()).hexdigest()=='3e9ec82fe650681ac01234e625d0390bf0f1fa584440cfff61875ad44f5ce56a'

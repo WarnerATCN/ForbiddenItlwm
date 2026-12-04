@@ -478,7 +478,13 @@ if [ -n "$MARKER" ]; then
     get() { printf '%s\n' "$REG" | sed -n "s/^\"ITLAWDLCoex$1\" = //p" | head -1 | tr -d '"'; }
     CH=$(get Channel); W=$(get OwnWidth); CL=$(get CountryLearned); ADDED=$(get Added); P5=$(get Peer5GHz)
     COUNTRY_NOTE="country learned: ${CL:-?}"
-    [ "$CC_OVERRIDE_ACCEPTED" = "1" ] && COUNTRY_NOTE="country override: ${CC_OVERRIDE_ACTIVE:-$CC_OVERRIDE}"
+    if [ "$CC_OVERRIDE_ACCEPTED" = "1" ]; then
+        if [ -n "$CC_OVERRIDE" ]; then
+            COUNTRY_NOTE="country override: ${CC_OVERRIDE_ACTIVE:-$CC_OVERRIDE}"
+        else
+            COUNTRY_NOTE="country from macOS: ${CC_OVERRIDE_ACTIVE:-?}"
+        fi
+    fi
     if [ -z "$ADDED" ]; then
         warn "No listener status yet. Join a Wi-Fi network and wait a minute, then run this again."
     elif { [ "$CH" = "149" ] || [ "$CH" = "44" ]; } && [ "$W" = "80" ]; then
@@ -497,8 +503,10 @@ if [ -n "$MARKER" ]; then
             1) info "Your iPhone's latest schedule names neither 149 nor 44.";;
         esac
         NOTICES=$(get CountryNotices); ANSWERS=$(get CountryAnswers)
-        if [ "$CC_OVERRIDE_ACCEPTED" = "1" ]; then
+        if [ "$CC_OVERRIDE_ACCEPTED" = "1" ] && [ -n "$CC_OVERRIDE" ]; then
             pass "The firmware country is locked to ${CC_OVERRIDE_ACTIVE:-$CC_OVERRIDE} via itlwm_cc=$CC_OVERRIDE."
+        elif [ "$CC_OVERRIDE_ACCEPTED" = "1" ]; then
+            pass "The firmware country is set to ${CC_OVERRIDE_ACTIVE:-?} from macOS's country code."
         elif [ "$CL" = "Yes" ] && [ "$CH" != "149" ] && [ "$CH" != "44" ]; then
             warn "The firmware learned a country this boot but still keeps the listener off channels 149 and 44. Its"
             warn "rules for this country don't allow AirDrop there, and the driver accepts that."
@@ -593,9 +601,11 @@ head1 "7. Network stack (QUIC for AirDrop)"
 # (net.link.generic.system.enable_netagent = 0). Network.framework then falls back from Skywalk
 # channel flows to plain sockets, QUIC's pacer stops working, and AirDrop's QUIC transfers degrade
 # (sharingd logs "quic_time_delta start time X is after end time Y" many times per transfer).
-# On Tahoe (kernel 25.6) OpenCore's PowerTimeoutKernelPanic quirk causes this by itself: it rewrites
-# the kernel string "com.apple" to "not.apple", and pf's anchor check uses the same string, so the
-# stock /etc/pf.conf (anchor "com.apple/*") counts as custom rules.
+# OpenCore's PowerTimeoutKernelPanic quirk causes this by itself: it rewrites the kernel string
+# "com.apple" to "not.apple", and pf's anchor check uses the same string, so the stock /etc/pf.conf
+# (anchor "com.apple/*") counts as custom rules. On kernel 25.6 the inline patch applies and the
+# rewrite only hits the power-state check; on older kernels it can miss, OpenCore falls back to the
+# bare string replacement, and pf breaks as well (seen on Sequoia 15.8.1, kernel 24.6.0).
 FILTER_STATE=$(sysctl -n net.filter_state 2>/dev/null)
 NETAGENT=$(sysctl -n net.link.generic.system.enable_netagent 2>/dev/null)
 NET_STACK=""
@@ -608,6 +618,12 @@ elif [ "$NETAGENT" = "0" ] && printf '%s' "$FILTER_STATE" | grep -q pf; then
     if [ "${OS_MAJOR:-0}" -ge 26 ] 2>/dev/null; then
         warn "Most likely cause on Tahoe: OpenCore Kernel > Quirks > PowerTimeoutKernelPanic. If your hackintosh"
         warn "doesn't need it (it stops a panic when a driver is slow to change power state), set it to false and reboot."
+    else
+        warn "Same cause on older macOS too: OpenCore Kernel > Quirks > PowerTimeoutKernelPanic. When the inline"
+        warn "patch doesn't fit the kernel, OpenCore rewrites the kernel string \"com.apple\" to \"not.apple\", and pf's"
+        warn "anchor check uses that string, so the stock pf.conf counts as custom rules. The boot log shows it:"
+        warn "  OCAK: No inline power state patch - ... trying fallback, then OCAK: [OK] Patch success power state"
+        warn "If your hackintosh boots and sleeps fine without the quirk, set it to false and reboot."
     fi
     info "Other causes: your own pf rules or a firewall app that loads pf anchors."
 elif [ "$NETAGENT" = "0" ]; then
