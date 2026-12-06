@@ -539,6 +539,7 @@ public:
     bool    awdlBaTxQueueFull(struct iwx_softc *);
     void    awdlCountryScan(struct iwx_softc *);
     static void    mccProbeTimeout(void *);
+    static void    rfkillPollTimeout(void *);
     int    iwx_mcc_apply_host_country(struct iwx_softc *, uint16_t);
     int    iwx_send_temp_report_ths_cmd(struct iwx_softc *);
     int    iwx_init_hw(struct iwx_softc *);
