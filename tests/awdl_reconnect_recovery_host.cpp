@@ -1,6 +1,7 @@
 // Host-only dependencies for extracted, unmodified driver methods.
 #include <cassert>
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -42,7 +43,12 @@ enum { IWX_FLAG_SHUTDOWN = 1, IWX_FLAG_SCANNING = 2, IWX_FW_CTXT_ACTION_ADD = 1,
 #define XYLog(...) ((void)0)
 #define DEVNAME(sc) "host"
 #define nitems(a) (sizeof(a) / sizeof((a)[0]))
-#define container_of(p, type, member) (reinterpret_cast<type *>(p))
+// As in the driver: step back from the member to its object. ItlIwx has members before com, so a plain
+// cast would point at the wrong address (PR #150).
+#define container_of(p, type, member) \
+    (_Pragma("clang diagnostic push") _Pragma("clang diagnostic ignored \"-Winvalid-offsetof\"") \
+     reinterpret_cast<type *>(reinterpret_cast<char *>(p) - offsetof(type, member)) \
+     _Pragma("clang diagnostic pop"))
 using IOReturn = int;
 using OSObject = void;
 using AbsoluteTime = uint64_t;

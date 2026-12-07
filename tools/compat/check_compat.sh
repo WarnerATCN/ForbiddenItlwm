@@ -60,6 +60,9 @@ if [ "$OS_BUILD" = "$TESTED_BUILD" ]; then
 elif [ "$OS_BUILD" = "25G422" ]; then
     pass "macOS $OS_VER ($OS_BUILD, a 26.7.4 beta): on the list from 0.7.0-alpha.3, from a user's check-my-mac report;"
     warn "the final 26.7.4 may be another build. 0.7.0-alpha.2 and older keep AirDrop off here."
+elif [ "$OS_BUILD" = "25G416" ]; then
+    pass "macOS $OS_VER ($OS_BUILD): on the list from 0.7.0-beta.3, from a user's check-my-mac report;"
+    warn "0.7.0-beta.2 and older keep AirDrop off here unless -itlawdlanybuild is set."
 elif [ "$OS_BUILD" = "25G229" ] || [ "$OS_BUILD" = "25G330" ]; then
     pass "macOS $OS_VER ($OS_BUILD): its Wi-Fi stack was checked offline and is supported from 0.7.0-alpha.2;"
     warn "0.7.0-alpha.1 and older keep AirDrop off here. See the bluetoothd check below."

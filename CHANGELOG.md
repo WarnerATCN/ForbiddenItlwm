@@ -7,6 +7,9 @@
 **Wi-Fi**
 - **Return to standard Intel LAR ([#149](https://github.com/retropineaple/ForbiddenItlwm/issues/149)).** 0.7.0-beta.2 sent `itlwm_cc` and macOS's country code to the card using Intel's test mode (source 9), which cuts Wi-Fi after a while (reported on AX211 `-68` in #149, and confirmed in that firmware's disassembly to arm a hardware-latched 15-minute lockout timer; hardware tests on AX211 `-68` also showed sources 2 and 3 refused with status 4). The card is back to standard Intel LAR as in 0.7.0-beta.1 (`ZZ` at init, no host country sent to the card, `ItlwmCountryOverride` removed). `itlwm_cc=<CC>` (lowercase works too) now only sets the country macOS uses, while beacon hints, IR-concurrent, and the scheduler's channel substitution (on by default; off with `-itlschednosub`) handle passive or mismatched 5 GHz AirDrop channels ([#122](https://github.com/retropineaple/ForbiddenItlwm/issues/122)).
 
+**macOS builds**
+- Tahoe 26.7.3's later build 25G416 is added, from sbx20100804's `check-my-mac.pl` report in [discussion #98](https://github.com/retropineaple/ForbiddenItlwm/discussions/98): its kernel differs from 25G342's, but every IO80211 table, AWDL layout, import and BTLEAdvFixup AirDrop pattern matches. Instant Hotspot's patterns on it aren't checked yet.
+
 ## 0.7.0-beta.2
 
 macOS now keeps a nearby iPhone in its connected devices while data flows, and the driver's AirDrop stations follow macOS's own peer cache, as on a Broadcom Mac. Instant Hotspot works on Tahoe with two opt-in BTLEAdvFixup flags, which also cover Sequoia and Sonoma (untested there). Wi-Fi applies a new address without restarting the firmware, tells the router when it leaves, applies `itlwm_cc` and macOS's country code to the firmware, and gets HT with routers that list more spatial streams than the card has. `-itlwmlidwake` (opt-in) brings Wi-Fi back faster after opening the lid, and two boot panics with other Lilu plugins are fixed. **BTLEAdvFixup 0.9.11.**
