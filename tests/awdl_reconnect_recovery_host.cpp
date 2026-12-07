@@ -94,7 +94,7 @@ static int awdlCoexGeneration = 7, awdlCoexAddingGen = -1, awdlCoexRemovingGen =
     awdlCoexPhyResult, awdlCoexMultiBindResult, awdlCoexMacResult, awdlCoexBindStatus,
     awdlCoexBindResult, awdlCoexLowLatencyResult, awdlCoexTeardownErrors,
     awdlCoexAdds, awdlCoexRemoves, awdlCoexChannel, awdlFixedChannel,
-    awdlCoexOrphanQueue = -1;
+    awdlCoexOrphanQueue = -1, awdlCoexOrphanGen = -1;
 static uint32_t awdlCoexToken, awdlCoexAddingNext, awdlCoexAddingOwner;
 static uint32_t awdlCoexAddsAfterRemove, awdlCoexAddsAfterRestart;
 static bool awdlCoexLostToRestart;
