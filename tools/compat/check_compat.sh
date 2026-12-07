@@ -60,6 +60,9 @@ if [ "$OS_BUILD" = "$TESTED_BUILD" ]; then
 elif [ "$OS_BUILD" = "25G422" ]; then
     pass "macOS $OS_VER ($OS_BUILD, a 26.7.4 beta): on the list from 0.7.0-alpha.3, from a user's check-my-mac report;"
     warn "the final 26.7.4 may be another build. 0.7.0-alpha.2 and older keep AirDrop off here."
+elif [ "$OS_BUILD" = "25G416" ]; then
+    pass "macOS $OS_VER ($OS_BUILD): on the list from 0.7.0-beta.3, from a user's check-my-mac report;"
+    warn "0.7.0-beta.2 and older keep AirDrop off here unless -itlawdlanybuild is set."
 elif [ "$OS_BUILD" = "25G229" ] || [ "$OS_BUILD" = "25G330" ]; then
     pass "macOS $OS_VER ($OS_BUILD): its Wi-Fi stack was checked offline and is supported from 0.7.0-alpha.2;"
     warn "0.7.0-alpha.1 and older keep AirDrop off here. See the bluetoothd check below."
@@ -285,7 +288,21 @@ LILU=$(kext_version as.vit9696.Lilu)
 IBTUNI=$(printf '%s\n' "$KEXTS" | awk '$1 ~ /IntelBTUnified$/ { gsub(/[()]/, "", $2); print $2; exit }')
 if [ -n "$IBTUNI" ]; then
     info "IntelBTUnified $IBTUNI is loaded. It replaces IntelBluetoothFirmware, IntelBTPatcher and BlueToolFixup."
-    warn "IntelBTUnified includes IntelBTPatcher's USB hook, which BTLEAdvFixup also uses with -btleadv, and Lilu panics when two plugins hook the same function. For AirDrop, use IntelBluetoothFirmware, BlueToolFixup and BTLEAdvFixup instead."
+    # From IntelBTUnified 1.1.0, -ibtupatchoff leaves out its IntelBTPatcher hook (#139), so BTLEAdvFixup is the only
+    # plugin routing it (BTLEAdvHookRouted 1). Without the flag both route it: Lilu panics, or from BTLEAdvFixup 0.9.11
+    # BTLEAdvFixup leaves the hook to the plugin that loaded first (BTLEAdvHookRouted 2) and its own HCI fixes are off.
+    IBTU_OFF=0
+    case " $(sysctl -n kern.bootargs 2>/dev/null) " in *" -ibtupatchoff "*) IBTU_OFF=1;; esac
+    HOOKROUTED=$(ioreg -l -w0 -d 1 2>/dev/null | sed -n 's/.*"BTLEAdvHookRouted" = \([0-9]*\).*/\1/p' | head -1)
+    if [ -z "$BTLEADV" ]; then
+        :
+    elif [ "$IBTU_OFF" -eq 0 ]; then
+        warn "IntelBTUnified includes IntelBTPatcher's USB hook, which BTLEAdvFixup also uses with -btleadv, and Lilu panics when two plugins hook the same function. From IntelBTUnified 1.1.0, add -ibtupatchoff to boot-args and load IntelBTUnified before BTLEAdvFixup; with older versions, use IntelBluetoothFirmware, BlueToolFixup and BTLEAdvFixup instead."
+    elif [ -n "$HOOKROUTED" ] && [ "$HOOKROUTED" != "1" ]; then
+        warn "-ibtupatchoff is set, but BTLEAdvHookRouted is $HOOKROUTED, not 1, so BTLEAdvFixup's Bluetooth command fixes aren't running. Check that IntelBTUnified is 1.1.0 or later and loads before BTLEAdvFixup."
+    else
+        pass "-ibtupatchoff is set, so IntelBTUnified leaves the USB hook to BTLEAdvFixup."
+    fi
 else
     [ -n "$IBTFW" ] && pass "IntelBluetoothFirmware $IBTFW is loaded." || warn "IntelBluetoothFirmware isn't loaded."
     [ -n "$BTFIX" ] && pass "BlueToolFixup $BTFIX is loaded." || warn "BlueToolFixup isn't loaded (needed for third-party Bluetooth on recent macOS)."
@@ -371,25 +388,12 @@ NEARBY=$(printf '%s\n' "$SP" | awk '/Other Local Wi-Fi Networks:/ { on=1; next }
 NO_149=" AF AI AN AW AZ BL BT BY DZ EG ET FO GE GF GI GL GP IM IR JP KH LS MA MF MQ MR MW PF PM RE SA SM SR TD TN TR UZ VA VC WF WS YE YT ZW "
 NARROW_149=" CF KE GU KP SV "
 CC_OVERRIDE=$(sysctl -n kern.bootargs 2>/dev/null | tr ' ' '\n' | sed -n 's/^itlwm_cc=//p' | head -1)
-CC_OVERRIDE_STATUS=$(ioreg -l -w0 -d 1 2>/dev/null | sed -n 's/.*"ItlwmCountryOverride" = "\([^"]*\)".*/\1/p' | head -1)
-CC_OVERRIDE_ACCEPTED=""
-CC_OVERRIDE_ACTIVE=""
-if [ -n "$CC_OVERRIDE_STATUS" ]; then
-    CC_OVERRIDE_ACCEPTED=$(printf '%s\n' "$CC_OVERRIDE_STATUS" | sed -n 's/.*accepted \([0-9]*\).*/\1/p')
-    CC_OVERRIDE_ACTIVE=$(printf '%s\n' "$CC_OVERRIDE_STATUS" | sed -n 's/.*active \([^ ]*\).*/\1/p')
-fi
-
 if [ -n "$CC_OVERRIDE" ]; then
-    if [ "$CC_OVERRIDE_ACCEPTED" = "1" ]; then
-        pass "Boot argument itlwm_cc=$CC_OVERRIDE is set and accepted by the firmware (active: ${CC_OVERRIDE_ACTIVE:-$CC_OVERRIDE}, source 9)."
-    elif [ -n "$CC_OVERRIDE_STATUS" ]; then
-        warn "Boot argument itlwm_cc=$CC_OVERRIDE is set, but the firmware refused it ($CC_OVERRIDE_STATUS)."
-        warn "Falling back to the firmware's own country detection."
-    else
-        warn "Boot argument itlwm_cc=$CC_OVERRIDE is set, but no firmware override was reported (older build or card without LAR)."
-    fi
+    CC_OVERRIDE_UP=$(printf '%s' "$CC_OVERRIDE" | tr '[:lower:]' '[:upper:]')
+    info "Boot argument itlwm_cc=$CC_OVERRIDE is set: macOS uses $CC_OVERRIDE_UP; the card itself learns the country from nearby networks."
+    [ -n "$CC" ] && info "Country Code reported by system_profiler: $CC"
     warn "Regulatory notice: only set itlwm_cc to the country you are physically in. Using another country's code"
-    warn "can unlock Wi-Fi channels or transmit power levels that are not legally permitted where you are."
+    warn "can cause AirDrop or Wi-Fi to pick channels that are not permitted where you are."
 fi
 if [ -z "$SP" ]; then
     warn "macOS returned no Wi-Fi details (is Wi-Fi on?)."
