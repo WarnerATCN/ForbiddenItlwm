@@ -385,25 +385,12 @@ NEARBY=$(printf '%s\n' "$SP" | awk '/Other Local Wi-Fi Networks:/ { on=1; next }
 NO_149=" AF AI AN AW AZ BL BT BY DZ EG ET FO GE GF GI GL GP IM IR JP KH LS MA MF MQ MR MW PF PM RE SA SM SR TD TN TR UZ VA VC WF WS YE YT ZW "
 NARROW_149=" CF KE GU KP SV "
 CC_OVERRIDE=$(sysctl -n kern.bootargs 2>/dev/null | tr ' ' '\n' | sed -n 's/^itlwm_cc=//p' | head -1)
-CC_OVERRIDE_STATUS=$(ioreg -l -w0 -d 1 2>/dev/null | sed -n 's/.*"ItlwmCountryOverride" = "\([^"]*\)".*/\1/p' | head -1)
-CC_OVERRIDE_ACCEPTED=""
-CC_OVERRIDE_ACTIVE=""
-if [ -n "$CC_OVERRIDE_STATUS" ]; then
-    CC_OVERRIDE_ACCEPTED=$(printf '%s\n' "$CC_OVERRIDE_STATUS" | sed -n 's/.*accepted \([0-9]*\).*/\1/p')
-    CC_OVERRIDE_ACTIVE=$(printf '%s\n' "$CC_OVERRIDE_STATUS" | sed -n 's/.*active \([^ ]*\).*/\1/p')
-fi
-
 if [ -n "$CC_OVERRIDE" ]; then
-    if [ "$CC_OVERRIDE_ACCEPTED" = "1" ]; then
-        pass "Boot argument itlwm_cc=$CC_OVERRIDE is set and accepted by the firmware (active: ${CC_OVERRIDE_ACTIVE:-$CC_OVERRIDE}, source 9)."
-    elif [ -n "$CC_OVERRIDE_STATUS" ]; then
-        warn "Boot argument itlwm_cc=$CC_OVERRIDE is set, but the firmware refused it ($CC_OVERRIDE_STATUS)."
-        warn "Falling back to the firmware's own country detection."
-    else
-        warn "Boot argument itlwm_cc=$CC_OVERRIDE is set, but no firmware override was reported (older build or card without LAR)."
-    fi
+    CC_OVERRIDE_UP=$(printf '%s' "$CC_OVERRIDE" | tr '[:lower:]' '[:upper:]')
+    info "Boot argument itlwm_cc=$CC_OVERRIDE is set: macOS uses $CC_OVERRIDE_UP; the card itself learns the country from nearby networks."
+    [ -n "$CC" ] && info "Country Code reported by system_profiler: $CC"
     warn "Regulatory notice: only set itlwm_cc to the country you are physically in. Using another country's code"
-    warn "can unlock Wi-Fi channels or transmit power levels that are not legally permitted where you are."
+    warn "can cause AirDrop or Wi-Fi to pick channels that are not permitted where you are."
 fi
 if [ -z "$SP" ]; then
     warn "macOS returned no Wi-Fi details (is Wi-Fi on?)."

@@ -8306,26 +8306,6 @@ static bool awdlPeerEverHeard;
 static uint64_t awdlPeerLastHeardUS;
 static ItlAWDL::ObservedCounts awdlSeen;
 // -itlmccprobe: record what the firmware says about its regulatory domain. Read-only.
-// Host-supplied country override (itlwm_cc=<CC> boot-arg or setCOUNTRY_CODE mailbox).
-static uint32_t mccHostCountry;
-static uint16_t mccUserCountry, mccHostApplied;
-static int mccHostAppliedGen = -1;
-static void itlMccScheduleApply();
-void itlMccNoteMacOSCountry(const char *country)
-{
-    if (!country)
-        return;
-    unsigned a = uint8_t(country[0]), b = uint8_t(country[1]);
-    if (a >= 'a' && a <= 'z') a -= 'a' - 'A';
-    if (b >= 'a' && b <= 'z') b -= 'a' - 'A';
-    if (a < 'A' || a > 'Z' || b < 'A' || b > 'Z' ||
-        (a == 'Z' && b == 'Z') || (a == 'X' && b == 'X')) {
-        __atomic_store_n(&mccHostCountry, 0, __ATOMIC_RELEASE);
-        return;
-    }
-    __atomic_store_n(&mccHostCountry, (a << 8) | b, __ATOMIC_RELEASE);
-    itlMccScheduleApply();
-}
 static bool mccProbe;
 static CTimeout *mccProbeTimer;
 static bool mccProbeNoticePending;
@@ -17740,10 +17720,6 @@ iwx_umac_scan_v14(struct iwx_softc *sc, int bgscan)
 void ItlIwx::
 iwx_mcc_update(struct iwx_softc *sc, struct iwx_mcc_chub_notif *notif)
 {
-    if (mccHostApplied && mccHostAppliedGen == sc->sc_generation &&
-        notif->source_id == IWX_MCC_SOURCE_WIFI && le16toh(notif->mcc) != mccHostApplied)
-        return;
-
     if (awdlRx && awdlWant149) {
         const uint16_t reported = le16toh(notif->mcc);
         ++awdlCountryNotices;
@@ -17808,12 +17784,6 @@ iwx_mcc_update(struct iwx_softc *sc, struct iwx_mcc_chub_notif *notif)
             mccProbeNoticePending = true;
             timeout_add_msec(&mccProbeTimer, 100);
         }
-    }
-    {
-        const uint16_t wanted = mccUserCountry ? mccUserCountry :
-            uint16_t(__atomic_load_n(&mccHostCountry, __ATOMIC_ACQUIRE));
-        if (wanted && le16toh(notif->mcc) != wanted && !awdlStopping && mccProbeTimer)
-            timeout_add_msec(&mccProbeTimer, 100);
     }
    struct ieee80211com *ic = &sc->sc_ic;
    struct _ifnet *ifp = IC2IFP(ic);
@@ -23195,7 +23165,7 @@ iwx_send_soc_conf(struct iwx_softc *sc)
 }
 
 int ItlIwx::
-iwx_mcc_request(struct iwx_softc *sc, uint16_t country, uint8_t source, ItlAWDL::MccSample *sample, bool apply, uint32_t key)
+iwx_mcc_request(struct iwx_softc *sc, uint16_t country, uint8_t source, ItlAWDL::MccSample *sample, bool apply)
 {
     const int requestGeneration = sc->sc_generation;
     // The reply is recorded. Only a current, successful response can replace the channel map.
@@ -23208,7 +23178,6 @@ iwx_mcc_request(struct iwx_softc *sc, uint16_t country, uint8_t source, ItlAWDL:
     memset(&mcc_cmd, 0, sizeof(mcc_cmd));
     mcc_cmd.mcc = htole16(country);
     mcc_cmd.source_id = source;
-    mcc_cmd.key = htole32(key);
     hcmd.len[0] = sizeof(struct iwx_mcc_update_cmd);
     hcmd.resp_pkt_len = IWX_CMD_RESP_MAX;
     int err = iwx_send_cmd(sc, &hcmd);
@@ -23550,56 +23519,12 @@ awdlCountryScan(struct iwx_softc *sc)
         (void)awdlCountryAnswer(sc);
 }
 
-extern IOCommandGate *_fCommandGate;
-static void itlMccScheduleApply()
-{
-    if (!mccUserCountry && !__atomic_load_n(&awdlStopping, __ATOMIC_ACQUIRE) && _fCommandGate && mccProbeTimer)
-        timeout_add_msec(&mccProbeTimer, 50);
-}
-
-int ItlIwx::
-iwx_mcc_apply_host_country(struct iwx_softc *sc, uint16_t country)
-{
-    static constexpr uint32_t kMccApiKey = 0xDEADBEE1U;
-    ItlAWDL::MccSample reply{};
-    const int generation = sc->sc_generation;
-    const int err = iwx_mcc_request(sc, country, IWX_MCC_SOURCE_MCC_API, &reply, true, kMccApiKey);
-    const bool accepted = !err && generation == sc->sc_generation &&
-        reply.status <= IWX_MCC_RESP_SAME_CHAN_PROFILE && reply.mcc == country;
-    char summary[200];
-    snprintf(summary, sizeof(summary),
-             "requested %c%c err %d status %u active %c%c src %u ch149 0x%04x ch36 0x%04x ch6 0x%04x gen %d accepted %u",
-             country >> 8, country & 255, err, reply.status,
-             (reply.mcc >> 8) >= 32 && (reply.mcc >> 8) < 127 ? (reply.mcc >> 8) : '?',
-             (reply.mcc & 255) >= 32 && (reply.mcc & 255) < 127 ? (reply.mcc & 255) : '?',
-             reply.source, reply.channel149, reply.channel36, reply.channel6, generation, accepted);
-    if (auto *root = IORegistryEntry::getRegistryRoot())
-        root->setProperty("ItlwmCountryOverride", summary);
-    if (!accepted) {
-        mccHostApplied = 0;
-        mccHostAppliedGen = -1;
-        return err ? err : EIO;
-    }
-    mccHostApplied = country;
-    mccHostAppliedGen = generation;
-    snprintf(sc->sc_fw_mcc, sizeof(sc->sc_fw_mcc), "%c%c", reply.mcc >> 8, reply.mcc & 255);
-    sc->sc_fw_mcc_int = htole16(reply.mcc);
-    if (sc->sc_ic.ic_event_handler)
-        (*sc->sc_ic.ic_event_handler)(&sc->sc_ic, IEEE80211_EVT_COUNTRY_CODE_UPDATE, nullptr);
-    return 0;
-}
-
 void ItlIwx::
 mccProbeTimeout(void *arg)
 {
     auto *sc = static_cast<struct iwx_softc *>(arg);
     ItlIwx *that = container_of(sc, ItlIwx, com);
     auto *ic = &sc->sc_ic;
-    const uint16_t wanted = mccUserCountry ? mccUserCountry : uint16_t(__atomic_load_n(&mccHostCountry, __ATOMIC_ACQUIRE));
-    if (wanted && (mccHostApplied != wanted || mccHostAppliedGen != sc->sc_generation) &&
-        (IC2IFP(ic)->if_flags & IFF_RUNNING) && sc->sc_nvm.lar_enabled &&
-        !(sc->sc_flags & (IWX_FLAG_HW_ERR | IWX_FLAG_SHUTDOWN | IWX_FLAG_RFKILL)))
-        (void)that->iwx_mcc_apply_host_country(sc, wanted);
     const bool notice = mccProbeNoticePending;
     mccProbeNoticePending = false;
     if (mccProbe && (IC2IFP(ic)->if_flags & IFF_RUNNING) &&
@@ -23831,23 +23756,12 @@ iwx_init_hw(struct iwx_softc *sc)
     }
     
     if (sc->sc_nvm.lar_enabled) {
-        const uint16_t initCountry = mccUserCountry ? mccUserCountry :
-            uint16_t(__atomic_load_n(&mccHostCountry, __ATOMIC_ACQUIRE));
-        if (initCountry) {
-            err = iwx_mcc_apply_host_country(sc, initCountry);
-            if (err) {
-                XYLog("%s: host country %c%c refused (%d), falling back to world domain\n",
-                      DEVNAME(sc), initCountry >> 8, initCountry & 255, err);
-                err = iwx_send_update_mcc_cmd(sc, awdlRx ? awdlCountry : "ZZ");
-            }
-        } else {
-            err = iwx_send_update_mcc_cmd(sc, awdlRx ? awdlCountry : "ZZ");
-            // A refused country must not take Wi-Fi down: fall back to the world domain.
-            if (err && awdlRx && strcmp(awdlCountry, "ZZ")) {
-                awdlLog("country %s refused: %d\n", awdlCountry, err);
-                memcpy(awdlCountry, "ZZ", sizeof(awdlCountry));
-                err = iwx_send_update_mcc_cmd(sc, "ZZ");
-            }
+        err = iwx_send_update_mcc_cmd(sc, awdlRx ? awdlCountry : "ZZ");
+        // A refused country must not take Wi-Fi down: fall back to the world domain.
+        if (err && awdlRx && strcmp(awdlCountry, "ZZ")) {
+            awdlLog("country %s refused: %d\n", awdlCountry, err);
+            memcpy(awdlCountry, "ZZ", sizeof(awdlCountry));
+            err = iwx_send_update_mcc_cmd(sc, "ZZ");
         }
         if (err) {
             XYLog("%s: could not init LAR (error %d)\n",
@@ -27117,18 +27031,6 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
     ic->ic_opmode = IEEE80211_M_STA;    /* default to BSS mode */
     {
         int dummy;
-        mccUserCountry = 0;
-        {
-            char country[3] = {};
-            if (PE_parse_boot_argn("itlwm_cc", country, sizeof(country))) {
-                unsigned a = uint8_t(country[0]), b = uint8_t(country[1]);
-                if (a >= 'a' && a <= 'z') a -= 'a' - 'A';
-                if (b >= 'a' && b <= 'z') b -= 'a' - 'A';
-                if (a >= 'A' && a <= 'Z' && b >= 'A' && b <= 'Z' &&
-                    !(a == 'Z' && b == 'Z') && !(a == 'X' && b == 'X'))
-                    mccUserCountry = uint16_t((a << 8) | b);
-            }
-        }
         mccProbe = PE_parse_boot_argn("-itlmccprobe", &dummy, sizeof(dummy));
         /*
          * WPA3-Personal (SAE) is opt-in: it changes the RSN IE we advertise
