@@ -8308,6 +8308,33 @@ static ItlAWDL::ObservedCounts awdlSeen;
 // -itlmccprobe: record what the firmware says about its regulatory domain. Read-only.
 static bool mccProbe;
 static CTimeout *mccProbeTimer;
+// RF-kill release poll. With AIRPORT_VTD, iwx_stop_device turns PCI bus mastering off, so the
+// MSI/MSI-X interrupt for the hardware RF-kill switch turning back OFF is never delivered: the
+// card stays stopped until the interface is cycled by hand (seen with the HP EliteBook airplane
+// key, which drives W_DISABLE). While the switch is on, read its MMIO bit once a second instead,
+// and restart the card when it clears, the same as the interrupt path would.
+static CTimeout *rfkillPollTimer;
+static void rfkillPollArm(struct iwx_softc *sc)
+{
+    if (rfkillPollTimer && !awdlStopping &&
+        (sc->sc_flags & IWX_FLAG_RFKILL) && !(sc->sc_flags & IWX_FLAG_SHUTDOWN))
+        timeout_add_msec(&rfkillPollTimer, 1000);
+}
+
+void ItlIwx::
+rfkillPollTimeout(void *arg)
+{
+    auto *sc = static_cast<struct iwx_softc *>(arg);
+    ItlIwx *that = container_of(sc, ItlIwx, com);
+    if (awdlStopping || (sc->sc_flags & IWX_FLAG_SHUTDOWN) || !(sc->sc_flags & IWX_FLAG_RFKILL))
+        return;
+    if (that->iwx_check_rfkill(sc) == 0) {
+        XYLog("%s RF_KILL released (polled); restarting the card\n", __FUNCTION__);
+        task_add(systq, &sc->init_task);
+        return;
+    }
+    rfkillPollArm(sc);
+}
 static bool mccProbeNoticePending;
 // AWDL on channel 149: the firmware's own country notice, answered at startup.
 static bool awdlCountryDiscovery, awdlCountryScanDone, awdlCountryNoticeSeen, awdlCountryAnswerPending;
@@ -9384,6 +9411,7 @@ static void awdlStopTimers()
     timeout_free(&awdlRxTimer);
     timeout_free(&awdlSchedFollowTimer);
     timeout_free(&mccProbeTimer);
+    timeout_free(&rfkillPollTimer);
     task_del(systq, &awdlSchedFollowTaskEntry);
     task_del(systq, &awdlCoexTxTaskEntry);
     task_del(systq, &awdlCoexTaskEntry);
@@ -25309,7 +25337,8 @@ iwx_intr(OSObject *object, IOInterruptEventSource* sender, int count)
     if (r1 & IWX_CSR_INT_BIT_RF_KILL) {
         handled |= IWX_CSR_INT_BIT_RF_KILL;
         XYLog("%s RF_KILL has been toggled\n", __FUNCTION__);
-        that->iwx_check_rfkill(sc);
+        if (that->iwx_check_rfkill(sc))
+            rfkillPollArm(sc);
         { itlFwNoteRestart(6); task_add(systq, &sc->init_task); }
         rv = 1;
         goto out_ena;
@@ -25453,7 +25482,9 @@ iwx_intr_msix(OSObject *object, IOInterruptEventSource* sender, int count)
     }
     
     if (inta_hw & IWX_MSIX_HW_INT_CAUSES_REG_RF_KILL) {
-        that->iwx_check_rfkill(sc);
+        XYLog("%s RF_KILL has been toggled (MSI-X)\n", __FUNCTION__);
+        if (that->iwx_check_rfkill(sc))
+            rfkillPollArm(sc);
         { itlFwNoteRestart(10); task_add(systq, &sc->init_task); }
     }
     
@@ -27040,6 +27071,7 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
          */
         ic->ic_wpa3 = PE_parse_boot_argn("-itlwmwpa3", &dummy, sizeof(dummy));
         timeout_set(&mccProbeTimer, mccProbeTimeout, sc);
+        timeout_set(&rfkillPollTimer, rfkillPollTimeout, sc);
         awdlCoexIrConcurrentOff = PE_parse_boot_argn("-itlawdlnoirconcurrent", &dummy, sizeof(dummy));
         // -itllog (#38): keep the driver's own log ring (the last 512 lines of XYLog, which otherwise only
         // reaches kprintf) on in normal use, and publish it as ITLAWDLLog, so a failed wake or firmware restart
