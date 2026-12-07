@@ -108,7 +108,7 @@ You only need this if the firmware picks up the wrong country, for example from 
 3. Add `itlwm_cc=` and that code to `boot-args`, for example `itlwm_cc=DE`, and restart.
 4. Check that macOS sees it: `system_profiler SPAirPortDataType | grep "Country Code"` (the first line should show your two-letter code).
 
-**Only set your own country.** Wi-Fi channels and transmit power are regulated in every country. A code for another country can open channels or power levels that aren't allowed where you are, which may break local law and interfere with other users of those frequencies, such as weather and aircraft radar on some 5 GHz channels. It can also break AirDrop or Wi-Fi: if that country doesn't allow your router's channel, the Mac can't join it, and if it doesn't allow the channel your iPhone uses for AirDrop (149 or 44), AirDrop falls back to channel 6 and gets very slow, or stops working. Don't use `itlwm_cc` to unlock channels: you are responsible for using it legally, and issues about channels a wrong code opened won't be supported.
+**Only set your own country.** `itlwm_cc` changes the country macOS uses, not the card's: the card keeps the rules it learned from nearby networks, so the code doesn't change which channels or transmit power the card allows. A code for another country still makes macOS plan for that country's channels. If they don't match what the card and your iPhone use, AirDrop can fall back to channel 6 and get very slow, or stop working. Use it only to correct a wrong country, never to unlock channels. Issues caused by another country's code won't be supported.
 
 ## Comparison flags
 
