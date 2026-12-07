@@ -1068,6 +1068,31 @@ static bool awdlCoexRemoveRequested;
 static bool awdlRawSamples;
 // A queue whose teardown failed, kept so a reset or late completion still knows it is the listener's.
 static int awdlCoexOrphanQueue = -1;
+static int awdlCoexOrphanGen = -1;
+static int awdlCoexGeneration = -1;
+static int awdlCoexBaGen = -1;
+static inline bool awdlGenMatches(const struct iwx_softc *sc, int qGen, bool allowPrevious)
+{
+    return qGen == sc->sc_generation || (allowPrevious && qGen == sc->sc_generation - 1);
+}
+static inline bool awdlCh6TxQueueMatches(const struct iwx_softc *sc, int qid, bool allowPrevious = false)
+{
+    return awdlCh6TxQueue >= 0 && awdlGenMatches(sc, awdlCh6TxGen, allowPrevious) && qid == awdlCh6TxQueue;
+}
+static inline bool awdlCoexQueueMatches(const struct iwx_softc *sc, int qid, bool allowPrevious = false)
+{
+    return awdlCoexQueue >= 0 && awdlGenMatches(sc, awdlCoexGeneration, allowPrevious) && qid == awdlCoexQueue;
+}
+static inline bool awdlCoexOrphanMatches(const struct iwx_softc *sc, int qid, bool allowPrevious = false)
+{
+    return awdlCoexOrphanQueue >= 0 && awdlGenMatches(sc, awdlCoexOrphanGen, allowPrevious) &&
+        qid == awdlCoexOrphanQueue;
+}
+static inline ItlAWDL::PeerSlot *awdlPeerForTxQueueInGen(const struct iwx_softc *sc, int qid,
+                                                         bool allowPrevious = false)
+{
+    return awdlGenMatches(sc, awdlCoexBaGen, allowPrevious) ? awdlPeerForTxQueue(qid) : nullptr;
+}
 // Set by setup just before it asks for the queue: TVQM checks them after the firmware's answer, before it
 // adopts a host ring, so a stale answer can't install one.
 static uint32_t awdlReclaimRefused; // Completion boundaries refused by iwx_txq_reclaim_ok.
@@ -3771,10 +3796,12 @@ iwx_reset_tx_ring(struct iwx_softc *sc, struct iwx_tx_ring *ring)
             awdlTxLog("single-frame pending ownership returned during ring reset\n");
         }
         // The listener's frames hold a node reference, released on completion; a reset has to release it too.
+        const bool stopping = (sc->sc_flags & IWX_FLAG_SHUTDOWN) != 0;
         if (data->m != NULL && data->in &&
-            ((awdlCoexQueue >= 0 && ring->qid == awdlCoexQueue) || (awdlCoexOrphanQueue >= 0 && ring->qid == awdlCoexOrphanQueue) ||
-             (awdlCh6TxQueue >= 0 && ring->qid == awdlCh6TxQueue) ||
-             awdlPeerForTxQueue(ring->qid) ||
+            (awdlCoexQueueMatches(sc, ring->qid, stopping) ||
+             awdlCoexOrphanMatches(sc, ring->qid, stopping) ||
+             awdlCh6TxQueueMatches(sc, ring->qid, stopping) ||
+             awdlPeerForTxQueueInGen(sc, ring->qid, stopping) != nullptr ||
              (awdlCoexBaTxResetting >= 0 && ring->qid == awdlCoexBaTxResetting))) {
             ieee80211_release_node(&sc->sc_ic, &data->in->in_ni);
             data->in = nullptr;
@@ -3788,8 +3815,10 @@ iwx_reset_tx_ring(struct iwx_softc *sc, struct iwx_tx_ring *ring)
         }
     }
 
-    if (awdlCoexOrphanQueue >= 0 && ring->qid == awdlCoexOrphanQueue)
+    if (awdlCoexOrphanMatches(sc, ring->qid, (sc->sc_flags & IWX_FLAG_SHUTDOWN) != 0)) {
         awdlCoexOrphanQueue = -1;
+        awdlCoexOrphanGen = -1;
+    }
     if (ring->qid == IWX_INVALID_QUEUE || !ring->desc) {
         return;
     }
@@ -4754,7 +4783,8 @@ iwx_tvqm_enable_txq(struct iwx_softc *sc, int tid, int ssn, uint32_t size, int s
     // Normal Wi-Fi doesn't run in this mode, so its low numbers are free for the peer's queue too,
     // apart from the command queue and the one the monitor already has.
     spareBaSlot = stationId == kAwdlBaStationId && sc->sc_ic.ic_opmode == IEEE80211_M_MONITOR &&
-        fwqid > 0 && fwqid != IWX_DQA_CMD_QUEUE && fwqid != awdlMonitorQueue;
+        fwqid > 0 && fwqid != IWX_DQA_CMD_QUEUE &&
+        !(awdlMonitorQueue >= 0 && awdlMonitorGeneration == sc->sc_generation && fwqid == awdlMonitorQueue);
     if (stationId == kAwdlBaStationId)
         awdlLog("peer queue assigned %d write %u slot allowed %u busy %u\n", fwqid, wr_idx,
                 spareBaSlot ? 1U : 0U, (unsigned)sc->txq[fwqid].queued);
@@ -4768,7 +4798,7 @@ iwx_tvqm_enable_txq(struct iwx_softc *sc, int tid, int ssn, uint32_t size, int s
             goto fail;
         }
         bool used = fwqid <= 0 || fwqid == IWX_DQA_CMD_QUEUE || fwqid == sc->first_data_qid ||
-            fwqid == awdlCoexOrphanQueue || (awdlCh6TxQueue >= 0 && fwqid == awdlCh6TxQueue);
+            awdlCoexOrphanMatches(sc, fwqid) || awdlCh6TxQueueMatches(sc, fwqid);
         for (int t = 0; t < int(nitems(sc->sc_tid_data)); ++t)
             used |= sc->sc_tid_data[t].qid == fwqid;
         if (used) {
@@ -4785,8 +4815,8 @@ iwx_tvqm_enable_txq(struct iwx_softc *sc, int tid, int ssn, uint32_t size, int s
     if (awdlCoexData && ItlAWDL::isPeerStation(unsigned(stationId)) && sc->sc_ic.ic_opmode == IEEE80211_M_STA) {
         // A listener peer's queue: a number no host queue uses, like the listener's own, nor another peer's.
         bool used = fwqid <= 0 || fwqid == IWX_DQA_CMD_QUEUE || fwqid == sc->first_data_qid ||
-            fwqid == awdlCoexOrphanQueue || fwqid == awdlCoexQueue || (awdlCh6TxQueue >= 0 && fwqid == awdlCh6TxQueue) ||
-            awdlPeerForTxQueue(fwqid);
+            awdlCoexOrphanMatches(sc, fwqid) || awdlCoexQueueMatches(sc, fwqid) ||
+            awdlCh6TxQueueMatches(sc, fwqid) || awdlPeerForTxQueueInGen(sc, fwqid) != nullptr;
         for (int t = 0; t < int(nitems(sc->sc_tid_data)); ++t)
             used |= sc->sc_tid_data[t].qid == fwqid;
         spareBaSlot = !used;
@@ -4798,8 +4828,9 @@ iwx_tvqm_enable_txq(struct iwx_softc *sc, int tid, int ssn, uint32_t size, int s
     if (stationId == kAwdlCh6TxStaId) {
         // channel 6's queue, a number no host queue uses, like the listener's.
         bool used = sc->sc_ic.ic_opmode != IEEE80211_M_STA || fwqid <= 0 || fwqid == IWX_DQA_CMD_QUEUE ||
-            fwqid == sc->first_data_qid || fwqid == awdlCoexOrphanQueue || fwqid == awdlCoexQueue ||
-            awdlPeerForTxQueue(fwqid) || fwqid == awdlMonitorQueue;   // station mode only, so no monitor-mode BA queue
+            fwqid == sc->first_data_qid || awdlCoexOrphanMatches(sc, fwqid) || awdlCoexQueueMatches(sc, fwqid) ||
+            awdlPeerForTxQueueInGen(sc, fwqid) != nullptr ||
+            (awdlMonitorQueue >= 0 && awdlMonitorGeneration == sc->sc_generation && fwqid == awdlMonitorQueue);   // station mode only, so no monitor-mode BA queue
         for (int t = 0; t < int(nitems(sc->sc_tid_data)); ++t)
             used |= sc->sc_tid_data[t].qid == fwqid;
         spareBaSlot = !used;
@@ -6940,7 +6971,6 @@ static bool awdlCoexSetupCurrent(int generation)
 static bool awdlCoexWant = true;
 static CTimeout *awdlCoexTimer;
 static struct task awdlCoexTaskEntry;
-static int awdlCoexGeneration = -1;
 static uint32_t awdlCoexAdds, awdlCoexRemoves, awdlCoexMacResult, awdlCoexBindResult, awdlCoexBindStatus;
 // Why the listener was added again (#16): after a normal removal (the station left RUN and came back), or
 // after a firmware restart dropped it without a removal. A rising restart count means the firmware is
@@ -7066,7 +7096,7 @@ static uint32_t awdlCoexRejectReasons[4];
 // acknowledge a session's frames with it on). By default it stays off for as long as the peer's firmware
 // station exists, and comes back when that station goes (see awdlCoexBaHandle).
 static bool awdlCoexBaFilterOff;
-static int awdlCoexBaFailedGen = -1, awdlCoexBaGen = -1;
+static int awdlCoexBaFailedGen = -1;
 // A firmware command for a peer station failed or may not have happened. Slot 0's failure quarantines Block Ack for
 // the generation, as before; another slot's only takes that slot out of use until the firmware restarts.
 static void awdlCoexBaFail(ItlAWDL::PeerSlot &slot, int gen)
@@ -13657,10 +13687,10 @@ iwx_rx_tx_cmd_single(struct iwx_softc *sc, struct iwx_rx_packet *pkt,
     
     KASSERT(tx_resp->frame_count == 1, "tx_resp->frame_count == 1");
     
-    const bool coexFrame = (awdlCoexQueue >= 0 && tx_resp->tx_queue == awdlCoexQueue) ||
-        (awdlCoexOrphanQueue >= 0 && tx_resp->tx_queue == awdlCoexOrphanQueue) ||
-        (awdlCh6TxQueue >= 0 && tx_resp->tx_queue == awdlCh6TxQueue) ||
-        awdlPeerForTxQueue(tx_resp->tx_queue) != nullptr;   // a peer's aggregation queue is AWDL's too
+    const bool coexFrame = awdlCoexQueueMatches(sc, tx_resp->tx_queue) ||
+        awdlCoexOrphanMatches(sc, tx_resp->tx_queue) ||
+        awdlCh6TxQueueMatches(sc, tx_resp->tx_queue) ||
+        awdlPeerForTxQueueInGen(sc, tx_resp->tx_queue) != nullptr;   // a peer's aggregation queue is AWDL's too
     bool burstFrame = false;
     if (awdlWindow > 1 && !awdlMonitorPending && awdlBurst.count && awdlMonitorGeneration == sc->sc_generation &&
         tx_resp->tx_queue == awdlMonitorQueue) {
@@ -13939,11 +13969,11 @@ iwx_rx_tx_ba_notif(struct iwx_softc *sc, struct iwx_rx_packet *pkt, struct iwx_r
         if (qid >= nitems(sc->txq) || !sc->txq[qid].ring_count)
             continue;
         ring = &sc->txq[qid];
-        const bool awdlBaQueue = int(qid) == awdlBaTxQueue;
-        ItlAWDL::PeerSlot *notifSlot = awdlPeerForTxQueue(int(qid));
-        const bool coexQueue = (awdlCoexQueue >= 0 && int(qid) == awdlCoexQueue) ||
-            (awdlCoexOrphanQueue >= 0 && int(qid) == awdlCoexOrphanQueue) || notifSlot ||
-            (awdlCh6TxQueue >= 0 && int(qid) == awdlCh6TxQueue);
+        const bool awdlBaQueue = awdlBaTxQueue >= 0 && awdlBaGeneration == sc->sc_generation && int(qid) == awdlBaTxQueue;
+        ItlAWDL::PeerSlot *notifSlot = awdlPeerForTxQueueInGen(sc, int(qid));
+        const bool coexQueue = awdlCoexQueueMatches(sc, int(qid)) ||
+            awdlCoexOrphanMatches(sc, int(qid)) || notifSlot ||
+            awdlCh6TxQueueMatches(sc, int(qid));
         // Slot 0's queue as before; a further slot's notifications note its queue draining and what it reclaimed,
         // for the same refill slot 0 gets below.
         const bool coexBaQueue = notifSlot == &awdlPeers[0];
@@ -14131,10 +14161,10 @@ iwx_rx_tx_cmd(struct iwx_softc *sc, struct iwx_rx_packet *pkt,
                     BUS_DMASYNC_POSTREAD);
     
     // The listener's completions say nothing about the station's transmit path.
-    const bool coexQueue = (awdlCoexQueue >= 0 && qid == awdlCoexQueue) ||
-        (awdlCoexOrphanQueue >= 0 && qid == awdlCoexOrphanQueue) ||
-        (awdlCh6TxQueue >= 0 && qid == awdlCh6TxQueue);
-    const bool peerAggQueue = awdlPeerForTxQueue(qid) != nullptr;
+    const bool coexQueue = awdlCoexQueueMatches(sc, qid) ||
+        awdlCoexOrphanMatches(sc, qid) ||
+        awdlCh6TxQueueMatches(sc, qid);
+    const bool peerAggQueue = awdlPeerForTxQueueInGen(sc, qid) != nullptr;
     if (!coexQueue && !peerAggQueue)
         sc->sc_tx_timer = 0;
     if (peerAggQueue) {
@@ -14175,7 +14205,9 @@ iwx_rx_tx_cmd(struct iwx_softc *sc, struct iwx_rx_packet *pkt,
         txd = &ring->data[idx];
         // laobamac d695c97: on the station's own queues the SSN is the next frame to send, so the
         // completed frame is the one before it. The AWDL queues keep their own accounting below.
-        if (!coexQueue && qid != awdlBaTxQueue && qid != awdlMonitorQueue && !peerAggQueue) {
+        const bool monBaQueue = awdlBaTxQueue >= 0 && awdlBaGeneration == sc->sc_generation && qid == awdlBaTxQueue;
+        const bool monQueue = awdlMonitorQueue >= 0 && awdlMonitorGeneration == sc->sc_generation && qid == awdlMonitorQueue;
+        if (!coexQueue && !monBaQueue && !monQueue && !peerAggQueue) {
             if (!itlTxCompletionValid(ring->tail, ring->queued, idx, ring->ring_count))
                 return;
             if (idx == ring->tail) {
@@ -14191,7 +14223,7 @@ iwx_rx_tx_cmd(struct iwx_softc *sc, struct iwx_rx_packet *pkt,
             const int freed = n > 0 ? (idx - ring->tail + n) % n : 0;
             awdlCoexLastBoundary = idx;
             awdlCoexLastSsn = ssn;
-            if (qid == awdlCoexQueue && n > 0 && freed >= 1 && freed <= ring->queued) {
+            if (awdlCoexQueueMatches(sc, qid) && n > 0 && freed >= 1 && freed <= ring->queued) {
                 awdlCoexLastCompletionUS = awdlUptimeUS();
                 awdlCoexStuckStreak = 0;
             }
@@ -14209,7 +14241,7 @@ iwx_rx_tx_cmd(struct iwx_softc *sc, struct iwx_rx_packet *pkt,
             // takes this status. A missing index identifies a candidate only when one descriptor was reclaimed.
             const int status = le16toh(tx_resp->status.status) & IWX_TX_STATUS_MSK;
             const bool ok = status == IWX_TX_STATUS_SUCCESS;
-            if (awdlCh6TxQueue >= 0 && int(qid) == awdlCh6TxQueue) {   // one frame in flight at a time
+            if (awdlCh6TxQueueMatches(sc, int(qid))) {   // one frame in flight at a time
                 ++(ok ? awdlCh6TxOK : awdlCh6TxFailed);
                 if (ok)
                     awdlAdvNote(1, awdlCh6TxTplUS, awdlUptimeUS());
@@ -14232,7 +14264,7 @@ iwx_rx_tx_cmd(struct iwx_softc *sc, struct iwx_rx_packet *pkt,
             for (int k = 0; k < freed; ++k) {
                 const int slot = (ring->tail + k) % n;
                 const bool own = slot == statusSlot;
-                if (qid == awdlCoexQueue && slot == awdlCoexPendingSlot && awdlCoexInFlight &&
+                if (awdlCoexQueueMatches(sc, qid) && slot == awdlCoexPendingSlot && awdlCoexInFlight &&
                     awdlCoexPendingGeneration == sc->sc_generation) {
                     awdlCoexInFlight = false;
                     awdlCoexPendingSlot = -1;
@@ -14269,7 +14301,7 @@ iwx_rx_tx_cmd(struct iwx_softc *sc, struct iwx_rx_packet *pkt,
                         ++awdlCoexSyncReclaimedUnknown; // Reclaimed; its own status isn't in this response.
                     }
                 }
-                if (!awdlCoexDataTx || qid != awdlCoexQueue || slot >= int(nitems(awdlCoexSlotKind)) ||
+                if (!awdlCoexDataTx || !awdlCoexQueueMatches(sc, qid) || slot >= int(nitems(awdlCoexSlotKind)) ||
                     !awdlCoexSlotKind[slot])
                     continue;
                 const uint8_t kind = awdlCoexSlotKind[slot];
@@ -21951,6 +21983,8 @@ awdlCoexListener(struct iwx_softc *sc, bool add)
         awdlCoexBaFilterOff = false;
         awdlCoexBaFilter = ItlAWDL::BaFilterState{};
         awdlCoexQueue = -1;
+        awdlCoexOrphanQueue = -1;
+        awdlCoexOrphanGen = -1;
         awdlCoexTxSetupTried = 0;
         awdlCoexGeneration = sc->sc_generation;
         ++awdlCoexToken;
@@ -22378,6 +22412,7 @@ awdlCoexTxSetup(struct iwx_softc *sc)
                     ++awdlCoexTeardownErrors;
                     awdlCoexBrokenGeneration = gen;
                     awdlCoexOrphanQueue = queue;
+                    awdlCoexOrphanGen = gen;
                 }
             } else if (gen == sc->sc_generation) {
                 iwx_reset_tx_ring(sc, &sc->txq[queue]);
@@ -22423,8 +22458,10 @@ awdlCoexTxTeardown(struct iwx_softc *sc)
     if (awdlCoexQueue >= 0 && awdlCoexQueue < int(nitems(sc->txq))) {
         if (!flushErr && !rmErr)
             iwx_reset_tx_ring(sc, &sc->txq[awdlCoexQueue]);
-        else
+        else {
             awdlCoexOrphanQueue = awdlCoexQueue;
+            awdlCoexOrphanGen = gen;
+        }
     }
     awdlCoexTxStaAdded = false;
     awdlCoexInFlight = false;
@@ -24178,6 +24215,29 @@ iwx_stop(struct _ifnet *ifp)
     //    refcnt_finalize(&sc->task_refs, "iwxstop");
     
     iwx_stop_device(sc);
+
+    /* Firmware reset dropped all AWDL stations, TVQM queues, and sessions. */
+    awdlCh6TxQueue = -1;
+    awdlCh6TxStaAdded = false;
+    awdlCh6TxSending = false;
+    awdlCh6TxTplUS = 0;
+    awdlCoexQueue = -1;
+    awdlCoexTxStaAdded = false;
+    awdlCoexInFlight = false;
+    awdlCoexPendingSlot = -1;
+    awdlCoexOrphanQueue = -1;
+    awdlCoexOrphanGen = -1;
+    awdlBaTxQueue = -1;
+    awdlSchedCh6Added = false;
+    awdlSchedHandleAdded = false;
+    awdlSchedSpActive = false;
+    awdlSchedSpAwaitStart = false;
+    for (unsigned sidx = 0; sidx < ItlAWDL::kMaxPeerSlots; ++sidx) {
+        awdlPeerHoldFree(sidx);
+        awdlPeers[sidx].txQueue = -1;
+        awdlPeers[sidx].added = false;
+        awdlPeers[sidx].txState = kCoexBaTxOff;
+    }
     
     /* Reset soft state. */
     
