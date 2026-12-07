@@ -422,7 +422,8 @@ static IOReturn sendExtra(void *that, IOService *provider, const StandardUSB::De
         extra->complete(kIODirectionOut);
     }
     extra->release();
-    if (result != kIOReturnSuccess) invalidatePresenceObservation(0, that);
+    if (result != kIOReturnSuccess)
+        invalidatePresenceObservation(0, that);
     return result;
 }
 
@@ -982,7 +983,8 @@ static void rewriteCompletion(void *owner, void *parameter, IOReturn status, uin
     if (!delayed->rewrite) {
         const auto original = delayed->original;
         IOFree(delayed, sizeof(*delayed));
-        if (original.action) original.action(original.owner, parameter, status, bytesTransferred);
+        if (original.action)
+            original.action(original.owner, parameter, status, bytesTransferred);
         return;
     }
     // readBytes() and writeBytes() need the descriptor wired, and only a hold this call took is known to
@@ -1135,12 +1137,14 @@ static IOReturn patched_pipe_io(void *that, IOMemoryDescriptor *dataBuffer, uint
             // "kIOReturnSuccess if the completion will be called in the future, otherwise error" (audit V-2).
             if (result != kIOReturnSuccess) {
                 IOFree(delayed, sizeof(*delayed));
-                if (observe) invalidatePresenceObservation(presenceEpoch);
+                if (observe)
+                    invalidatePresenceObservation(presenceEpoch);
             }
             return result;
         }
     }
-    if (observe) invalidatePresenceObservation(presenceEpoch);
+    if (observe)
+        invalidatePresenceObservation(presenceEpoch);
     return FunctionCast(patched_pipe_io, orig_pipe_io)(that, dataBuffer, bytesTransferred, completion, completionTimeoutMs);
 }
 
@@ -1357,7 +1361,8 @@ PluginConfiguration ADDPR(config) {
             noteHook("BTLEAdvPipeHooks", (configRouted ? 1U : 0U) | (initRouted ? 2U : 0U) | (ioRouted ? 4U : 0U));
             presenceOrderEnabled = presenceOrderRequested && presencePublishCall && routed && ioRouted &&
                                    (configRouted || initRouted);
-            if (presencePublishCall) thread_call_enter(presencePublishCall);
+            if (presencePublishCall)
+                thread_call_enter(presencePublishCall);
         });
     }
 };
