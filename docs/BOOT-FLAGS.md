@@ -182,3 +182,8 @@ recognized complete legacy AirDrop format and confirmed controller metadata;
 unknown layouts, equal hashes or permutation exhaustion remain unchanged.
 `BTLEAdvPresenceOrder` reports readiness and numerical metadata/USB counters.
 Counters are not proof of over-the-air transmission or repaired discovery.
+If a rewrite cannot be prepared or committed, the original command and callback
+pass through unchanged; real USB failures are never retried. The opt-in scratch
+frame stays outside the ordinary command path, and presence metadata callbacks
+use a separate short-held spinlock. Cross-account Contacts Only discovery with
+just one known identifier still needs hardware validation.

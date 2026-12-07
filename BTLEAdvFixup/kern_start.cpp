@@ -173,72 +173,121 @@ static void noteHook(const char *key, uint32_t value) {
 
 // This advertiser-only policy is completely dormant without its own boot flag.
 // Address and parameter metadata become usable only after actual controller ACKs.
-static bool presenceOrderRequested {}, presenceOrderEnabled {};
-static thread_call_t presencePublishCall {};
-static BTLEAdv::PresenceOrderState presenceOrderState {}; // hciLock
-static uint32_t presenceWritesPending {};
-static void publishPresenceOrder(){
-    if(!presenceOrderRequested||!hciLock)return;
-    IOLockLock(hciLock);const auto v=presenceOrderState.stats;const auto epoch=presenceOrderState.epoch;
-    const auto blocked=presenceOrderState.blocked;unsigned known=0,mapped=0,unresolved=0,groups=0;
-    for(const auto&p:presenceOrderState.sets){known+=p.addressKnown&&p.parametersKnown&&p.randomLegacy;mapped+=p.key<BTLEAdv::kPresenceOrderKeys;unresolved+=p.pending;}
-    for(const auto&g:presenceOrderState.groups)groups+=g.active;
-    IOLockUnlock(hciLock);
-    char text[1280];snprintf(text,sizeof(text),"v1 requested=%u enabled=%u epoch=%llu blocked=%u knownSets=%u mappedSets=%u unresolvedMetadata=%u unresolvedGroups=%u plans=%llu mapped=%llu rewrittenIntents=%llu unchangedIntents=%llu noAddress=%llu unsupported=%llu noOrder=%llu capacity=%llu stale=%llu metadataResets=%llu acknowledged=%llu failed=%llu ambiguous=%llu invalid=%llu modifiedUSBCompleted=%llu modifiedUSBFailed=%llu resourceFailed=%llu ackGroups=%llu ackGroupCommands=%llu ackGroupsRejected=%llu extraCommands=0",
-        presenceOrderRequested?1U:0U,presenceOrderEnabled?1U:0U,epoch,unsigned(blocked),known,mapped,unresolved,groups,v.plans,v.mapped,v.rewritten,v.unchanged,v.noAddress,v.unsupported,v.noOrder,v.capacity,v.stale,v.resets,v.acknowledged,v.failed,v.ambiguous,v.invalid,v.USBCompleted,v.USBFailed,v.resourceFailed,v.groupsConfirmed,v.groupCommandsConfirmed,v.groupsRejected);
-    IORegistryEntry::getRegistryRoot()->setProperty("BTLEAdvPresenceOrder",text);
+static bool presenceOrderRequested{}, presenceOrderEnabled{};
+static thread_call_t presencePublishCall{};
+// Completion callbacks must not take hciLock (a sleeping mutex). This separate
+// lock protects only bounded metadata/planning work, never I/O or allocation.
+static IOSimpleLock *presenceLock{};
+static void *presenceOwner{};
+static BTLEAdv::PresenceOrderState presenceOrderState{};
+static uint32_t presenceWritesPending{};
+
+static void publishPresenceOrder() {
+    if (!presenceOrderRequested || !presenceLock)
+        return;
+    const IOInterruptState interrupts = IOSimpleLockLockDisableInterrupt(presenceLock);
+    const auto v = presenceOrderState.stats;
+    const auto epoch = presenceOrderState.epoch;
+    const auto blocked = presenceOrderState.blocked;
+    unsigned known = 0, mapped = 0, unresolved = 0, groups = 0;
+    for (const auto &set : presenceOrderState.sets) {
+        known += set.addressKnown && set.parametersKnown && set.randomLegacy;
+        mapped += set.key < BTLEAdv::kPresenceOrderKeys;
+        unresolved += set.pending;
+    }
+    for (const auto &group : presenceOrderState.groups)
+        groups += group.active;
+    IOSimpleLockUnlockEnableInterrupt(presenceLock, interrupts);
+    char text[1280];
+    snprintf(text, sizeof(text),
+             "v1 requested=%u enabled=%u epoch=%llu blocked=%u knownSets=%u mappedSets=%u "
+             "unresolvedMetadata=%u unresolvedGroups=%u plans=%llu mapped=%llu rewrittenIntents=%llu "
+             "unchangedIntents=%llu noAddress=%llu unsupported=%llu noOrder=%llu capacity=%llu stale=%llu "
+             "metadataResets=%llu acknowledged=%llu failed=%llu ambiguous=%llu invalid=%llu "
+             "modifiedUSBCompleted=%llu modifiedUSBFailed=%llu resourceFailed=%llu ackGroups=%llu "
+             "ackGroupCommands=%llu ackGroupsRejected=%llu extraCommands=0",
+             presenceOrderRequested ? 1U : 0U, presenceOrderEnabled ? 1U : 0U, epoch, unsigned(blocked), known, mapped,
+             unresolved, groups, v.plans, v.mapped, v.rewritten, v.unchanged, v.noAddress, v.unsupported, v.noOrder,
+             v.capacity, v.stale, v.resets, v.acknowledged, v.failed, v.ambiguous, v.invalid, v.USBCompleted,
+             v.USBFailed, v.resourceFailed, v.groupsConfirmed, v.groupCommandsConfirmed, v.groupsRejected);
+    IORegistryEntry::getRegistryRoot()->setProperty("BTLEAdvPresenceOrder", text);
 }
 
-static void publishPresence(thread_call_param_t, thread_call_param_t) { publishPresenceOrder(); }
-static void observePresenceSubmission(void *device, const uint8_t *bytes, size_t captured, size_t transport) {
-    if (!presenceOrderEnabled) return;
-    IOLockLock(hciLock);
-    if (hciOwner == device)
-        BTLEAdv::notePresenceOrderCommand(presenceOrderState, bytes, captured, transport, nowNanoseconds());
-    IOLockUnlock(hciLock);
-    thread_call_enter(presencePublishCall);
+static void publishPresence(thread_call_param_t, thread_call_param_t) {
+    publishPresenceOrder();
 }
-static void invalidatePresenceObservation(uint64_t epoch = 0, void *device = nullptr) {
-    if (!presenceOrderEnabled) return;
-    IOLockLock(hciLock);
-    if ((!epoch || epoch == presenceOrderState.epoch) && (!device || device == hciOwner))
+
+static void resetPresenceController(void *device) {
+    if (!presenceOrderEnabled)
+        return;
+    const IOInterruptState interrupts = IOSimpleLockLockDisableInterrupt(presenceLock);
+    if (presenceOwner != device) {
         BTLEAdv::resetPresenceOrder(presenceOrderState, nowNanoseconds());
-    IOLockUnlock(hciLock);
+        presenceOwner = device;
+    }
+    IOSimpleLockUnlockEnableInterrupt(presenceLock, interrupts);
+}
+
+static void observePresenceSubmission(void *device, const uint8_t *bytes, size_t captured, size_t transport) {
+    if (!presenceOrderEnabled)
+        return;
+    const IOInterruptState interrupts = IOSimpleLockLockDisableInterrupt(presenceLock);
+    if (presenceOwner == device)
+        BTLEAdv::notePresenceOrderCommand(presenceOrderState, bytes, captured, transport, nowNanoseconds());
+    IOSimpleLockUnlockEnableInterrupt(presenceLock, interrupts);
     thread_call_enter(presencePublishCall);
 }
-// Observe an owned copy of the real controller event before the existing length
-// fix can rewrite it. Never modify this read or manufacture a completion.
+
+static void invalidatePresenceObservation(uint64_t epoch = 0, void *device = nullptr) {
+    if (!presenceOrderEnabled)
+        return;
+    const IOInterruptState interrupts = IOSimpleLockLockDisableInterrupt(presenceLock);
+    if ((!epoch || epoch == presenceOrderState.epoch) && (!device || device == presenceOwner))
+        BTLEAdv::resetPresenceOrder(presenceOrderState, nowNanoseconds());
+    IOSimpleLockUnlockEnableInterrupt(presenceLock, interrupts);
+    thread_call_enter(presencePublishCall);
+}
+
+// Observe a copy before the existing length fix rewrites any controller events.
+// Descriptor holds and copies remain outside the metadata spinlock.
 static void observePresenceEvents(IOMemoryDescriptor *buffer, IOReturn status, uint32_t length, uint64_t epoch) {
-    uint8_t events[512] {};
+    uint8_t events[512];
     const bool held = status == kIOReturnSuccess && buffer && length >= 2 && length <= sizeof(events) &&
-        buffer->getLength() >= length && buffer->prepare(kIODirectionIn) == kIOReturnSuccess;
+                      buffer->getLength() >= length && buffer->prepare(kIODirectionIn) == kIOReturnSuccess;
     bool copied = false;
     if (held) {
         copied = buffer->readBytes(0, events, length) == length;
         buffer->complete(kIODirectionIn);
     }
-    if (!copied) { invalidatePresenceObservation(epoch); return; }
-    IOLockLock(hciLock);
+    if (!copied) {
+        invalidatePresenceObservation(epoch);
+        return;
+    }
+    const IOInterruptState interrupts = IOSimpleLockLockDisableInterrupt(presenceLock);
     if (epoch == presenceOrderState.epoch)
         BTLEAdv::notePresenceOrderEvents(presenceOrderState, events, length, nowNanoseconds());
-    IOLockUnlock(hciLock);
+    IOSimpleLockUnlockEnableInterrupt(presenceLock, interrupts);
     thread_call_enter(presencePublishCall);
 }
-static size_t capturePresenceData(const uint8_t *prefix, size_t captured,
-                                 const StandardUSB::DeviceRequest &request, void *data,
-                                 IOMemoryDescriptor *descriptor, uint8_t *out, size_t capacity) {
-    if (!presenceOrderEnabled || captured < 3 || prefix[0] != 0x37 || prefix[1] != 0x20 ||
-        request.wLength < 7 || request.wLength > capacity) return 0;
-    if (data) { memcpy(out, data, request.wLength); return request.wLength; }
+
+static size_t capturePresenceData(const uint8_t *prefix, size_t captured, const StandardUSB::DeviceRequest &request,
+                                  void *data, IOMemoryDescriptor *descriptor, uint8_t *out, size_t capacity) {
+    if (!presenceOrderEnabled || captured < 3 || prefix[0] != 0x37 || prefix[1] != 0x20 || request.wLength < 7 ||
+        request.wLength > capacity)
+        return 0;
+    if (data) {
+        memcpy(out, data, request.wLength);
+        return request.wLength;
+    }
     if (descriptor && descriptor->getLength() >= request.wLength &&
         descriptor->prepare(kIODirectionOut) == kIOReturnSuccess) {
         const auto read = descriptor->readBytes(0, out, request.wLength);
         descriptor->complete(kIODirectionOut);
-        if (read == request.wLength) return request.wLength;
+        if (read == request.wLength)
+            return request.wLength;
     }
     return 0;
 }
-
 
 // APFS's check of file data read from disk (#62). For bluetoothd's file, when the block being checked holds a
 // page as the patches left it, the check gets a copy with that page's original bytes; the pages themselves keep
@@ -543,64 +592,159 @@ static IOReturn sendIrkTranslation(void *that, IOService *provider, StandardUSB:
 }
 
 struct PresenceOrderRequest {
-    IORegistryEntry*device{};IOService*provider{};IOBufferMemoryDescriptor*buffer{};
-    IOUSBHostCompletion original{};uint32_t expected{};
+    IORegistryEntry *device{};
+    IOService *provider{};
+    IOBufferMemoryDescriptor *buffer{};
+    IOUSBHostCompletion original{};
+    IOUSBHostCompletion wrapped{};
+    uint32_t expected{};
 };
-static void freePresenceOrderRequest(PresenceOrderRequest*p){
-    if(p->buffer){p->buffer->complete(kIODirectionOut);p->buffer->release();}
-    if(p->provider)p->provider->release();p->device->release();IOFree(p,sizeof(*p));
-    __atomic_sub_fetch(&presenceWritesPending,1,__ATOMIC_RELAXED);
-}
-static void notePresenceOrderUSB(IOReturn status,uint32_t bytes,uint32_t expected){
-    IOLockLock(hciLock);++presenceOrderState.stats.USBCompleted;
-    if(status!=kIOReturnSuccess||bytes!=expected)++presenceOrderState.stats.USBFailed;
-    IOLockUnlock(hciLock);if(presencePublishCall)thread_call_enter(presencePublishCall);
-}
-static IOReturn failedPresenceOrderSubmit(unsigned int&length,IOReturn result){
-    IOLockLock(hciLock);++presenceOrderState.stats.resourceFailed;IOLockUnlock(hciLock);
-    length=0;if(presencePublishCall)thread_call_enter(presencePublishCall);return result;
-}
-static void completedPresenceOrder(void*owner,void*parameter,IOReturn status,uint32_t bytes){
-    auto*p=static_cast<PresenceOrderRequest*>(owner);const auto original=p->original;
-    notePresenceOrderUSB(status,bytes,p->expected);freePresenceOrderRequest(p);
-    if(original.action)original.action(original.owner,parameter,status,bytes);
-}
-static IOReturn submitPresenceOrder(void*that,IOService*provider,StandardUSB::DeviceRequest&request,void*data,
-        IOMemoryDescriptor*descriptor,unsigned int&length,IOUSBHostCompletion*completion,uint32_t timeout,
-        const BTLEAdv::PresenceOrderPlan&plan){
-    if(request.wLength!=plan.length)return failedPresenceOrderSubmit(length,kIOReturnBadArgument);
-    if(!plan.changed){
-        IOLockLock(hciLock);const bool accepted=hciOwner==that&&BTLEAdv::commitPresenceOrder(presenceOrderState,plan,nowNanoseconds());IOLockUnlock(hciLock);
-        if(!accepted)return failedPresenceOrderSubmit(length,kIOReturnNotReady);
-        observePresenceSubmission(that,plan.original,plan.length,request.wLength);
-        if(presencePublishCall)thread_call_enter(presencePublishCall);
-        return FunctionCast(patched_device_request,orig_device_request)(that,provider,request,data,descriptor,length,completion,timeout);
+
+static void freePresenceOrderRequest(PresenceOrderRequest *request) {
+    if (request->buffer) {
+        request->buffer->complete(kIODirectionOut);
+        request->buffer->release();
     }
-    if(__atomic_add_fetch(&presenceWritesPending,1,__ATOMIC_RELAXED)>4){
-        __atomic_sub_fetch(&presenceWritesPending,1,__ATOMIC_RELAXED);return failedPresenceOrderSubmit(length,kIOReturnNoResources);
-    }
-    auto*p=static_cast<PresenceOrderRequest*>(IOMalloc(sizeof(PresenceOrderRequest)));
-    if(!p){__atomic_sub_fetch(&presenceWritesPending,1,__ATOMIC_RELAXED);return failedPresenceOrderSubmit(length,kIOReturnNoMemory);}
-    *p={};p->device=static_cast<IORegistryEntry*>(that);p->device->retain();p->provider=provider;if(provider)provider->retain();p->expected=plan.length;if(completion)p->original=*completion;
-    auto*buffer=IOBufferMemoryDescriptor::withBytes(plan.replacement,plan.length,kIODirectionOut);
-    if(!buffer){freePresenceOrderRequest(p);return failedPresenceOrderSubmit(length,kIOReturnNoMemory);}
-    const auto prepared=buffer->prepare(kIODirectionOut);
-    if(prepared!=kIOReturnSuccess){buffer->release();freePresenceOrderRequest(p);return failedPresenceOrderSubmit(length,prepared);}
-    p->buffer=buffer;
-    IOLockLock(hciLock);const bool accepted=hciOwner==that&&BTLEAdv::commitPresenceOrder(presenceOrderState,plan,nowNanoseconds());IOLockUnlock(hciLock);
-    if(!accepted){freePresenceOrderRequest(p);return failedPresenceOrderSubmit(length,kIOReturnNotReady);}
-    observePresenceSubmission(that,plan.replacement,plan.length,request.wLength);
-    if(presencePublishCall)thread_call_enter(presencePublishCall);
-    if(completion){
-        auto wrapped=*completion;wrapped.owner=p;wrapped.action=completedPresenceOrder;
-        const auto result=FunctionCast(patched_device_request,orig_device_request)(that,provider,request,nullptr,p->buffer,length,&wrapped,timeout);
-        // Success may have completed/freed inline. Rejected calls have no callback.
-        if(result!=kIOReturnSuccess){notePresenceOrderUSB(result,length,p->expected);freePresenceOrderRequest(p);}
-        return result;
-    }
-    const auto result=FunctionCast(patched_device_request,orig_device_request)(that,provider,request,nullptr,p->buffer,length,nullptr,timeout);
-    notePresenceOrderUSB(result,length,p->expected);freePresenceOrderRequest(p);return result;
+    if (request->provider)
+        request->provider->release();
+    request->device->release();
+    IOFree(request, sizeof(*request));
+    __atomic_sub_fetch(&presenceWritesPending, 1, __ATOMIC_RELAXED);
 }
+
+static void notePresenceOrderUSB(IOReturn status, uint32_t bytes, uint32_t expected) {
+    const IOInterruptState interrupts = IOSimpleLockLockDisableInterrupt(presenceLock);
+    ++presenceOrderState.stats.USBCompleted;
+    if (status != kIOReturnSuccess || bytes != expected)
+        ++presenceOrderState.stats.USBFailed;
+    IOSimpleLockUnlockEnableInterrupt(presenceLock, interrupts);
+    thread_call_enter(presencePublishCall);
+}
+
+// The optimization failed before any USB submit. Discard the inferred mapping,
+// then let the caller submit its unchanged original command exactly once.
+static bool abandonPresenceOrder(void *device, uint64_t epoch = 0) {
+    const IOInterruptState interrupts = IOSimpleLockLockDisableInterrupt(presenceLock);
+    ++presenceOrderState.stats.resourceFailed;
+    if (presenceOwner == device && (!epoch || epoch == presenceOrderState.epoch))
+        BTLEAdv::resetPresenceOrder(presenceOrderState, nowNanoseconds());
+    IOSimpleLockUnlockEnableInterrupt(presenceLock, interrupts);
+    thread_call_enter(presencePublishCall);
+    return false;
+}
+
+static bool commitPresencePlan(void *device, const BTLEAdv::PresenceOrderPlan &plan) {
+    const IOInterruptState interrupts = IOSimpleLockLockDisableInterrupt(presenceLock);
+    const bool accepted =
+        presenceOwner == device && BTLEAdv::commitPresenceOrder(presenceOrderState, plan, nowNanoseconds());
+    IOSimpleLockUnlockEnableInterrupt(presenceLock, interrupts);
+    return accepted;
+}
+
+static void completedPresenceOrder(void *owner, void *parameter, IOReturn status, uint32_t bytes) {
+    auto *request = static_cast<PresenceOrderRequest *>(owner);
+    const auto original = request->original;
+    notePresenceOrderUSB(status, bytes, request->expected);
+    freePresenceOrderRequest(request);
+    if (original.action)
+        original.action(original.owner, parameter, status, bytes);
+}
+
+static bool submitPresenceOrder(void *that, IOService *provider, StandardUSB::DeviceRequest &request, void *data,
+                                IOMemoryDescriptor *descriptor, unsigned int &length, IOUSBHostCompletion *completion,
+                                uint32_t timeout, const BTLEAdv::PresenceOrderPlan &plan, IOReturn &result) {
+    if (request.wLength != plan.length)
+        return abandonPresenceOrder(that, plan.epoch);
+    if (!plan.changed) {
+        if (!commitPresencePlan(that, plan))
+            return abandonPresenceOrder(that, plan.epoch);
+        observePresenceSubmission(that, plan.original, plan.length, request.wLength);
+        thread_call_enter(presencePublishCall);
+        result = FunctionCast(patched_device_request, orig_device_request)(that, provider, request, data, descriptor,
+                                                                           length, completion, timeout);
+        return true;
+    }
+    if (__atomic_add_fetch(&presenceWritesPending, 1, __ATOMIC_RELAXED) > 4) {
+        __atomic_sub_fetch(&presenceWritesPending, 1, __ATOMIC_RELAXED);
+        return abandonPresenceOrder(that, plan.epoch);
+    }
+    auto *context = static_cast<PresenceOrderRequest *>(IOMalloc(sizeof(PresenceOrderRequest)));
+    if (!context) {
+        __atomic_sub_fetch(&presenceWritesPending, 1, __ATOMIC_RELAXED);
+        return abandonPresenceOrder(that, plan.epoch);
+    }
+    *context = {};
+    context->device = static_cast<IORegistryEntry *>(that);
+    context->device->retain();
+    context->provider = provider;
+    if (provider)
+        provider->retain();
+    context->expected = plan.length;
+    if (completion)
+        context->original = *completion;
+    auto *buffer = IOBufferMemoryDescriptor::withBytes(plan.replacement, plan.length, kIODirectionOut);
+    if (!buffer) {
+        freePresenceOrderRequest(context);
+        return abandonPresenceOrder(that, plan.epoch);
+    }
+    const auto prepared = buffer->prepare(kIODirectionOut);
+    if (prepared != kIOReturnSuccess) {
+        buffer->release();
+        freePresenceOrderRequest(context);
+        return abandonPresenceOrder(that, plan.epoch);
+    }
+    context->buffer = buffer;
+    if (!commitPresencePlan(that, plan)) {
+        freePresenceOrderRequest(context);
+        return abandonPresenceOrder(that, plan.epoch);
+    }
+    observePresenceSubmission(that, plan.replacement, plan.length, request.wLength);
+    thread_call_enter(presencePublishCall);
+    if (completion) {
+        context->wrapped = *completion;
+        context->wrapped.owner = context;
+        context->wrapped.action = completedPresenceOrder;
+        result = FunctionCast(patched_device_request, orig_device_request)(that, provider, request, nullptr, buffer,
+                                                                           length, &context->wrapped, timeout);
+        // Successful completion may have freed context inline. An actual USB
+        // rejection has no callback and must not retry a second command.
+        if (result != kIOReturnSuccess) {
+            notePresenceOrderUSB(result, length, context->expected);
+            freePresenceOrderRequest(context);
+        }
+        return true;
+    }
+    result = FunctionCast(patched_device_request, orig_device_request)(that, provider, request, nullptr, buffer, length,
+                                                                       nullptr, timeout);
+    notePresenceOrderUSB(result, length, context->expected);
+    freePresenceOrderRequest(context);
+    return true;
+}
+
+// Keep the capture/plan frame out of every ordinary HCI command, including when
+// the opt-in flag is off. Do not inline this frame into patched_device_request.
+__attribute__((noinline)) static bool tryPresenceOrder(void *that, IOService *provider,
+                                                       StandardUSB::DeviceRequest &request, void *data,
+                                                       IOMemoryDescriptor *descriptor, unsigned int &length,
+                                                       IOUSBHostCompletion *completion, uint32_t timeout,
+                                                       const uint8_t *prefix, size_t captured, IOReturn &result) {
+    if (captured < 3 || prefix[0] != 0x37 || prefix[1] != 0x20 || request.wLength < 7 ||
+        request.wLength > BTLEAdv::kPresenceOrderCommand)
+        return false;
+    uint8_t bytes[BTLEAdv::kPresenceOrderCommand];
+    const size_t count = capturePresenceData(prefix, captured, request, data, descriptor, bytes, sizeof(bytes));
+    if (!count)
+        return abandonPresenceOrder(that);
+    BTLEAdv::PresenceOrderPlan plan{};
+    const IOInterruptState interrupts = IOSimpleLockLockDisableInterrupt(presenceLock);
+    const bool planned = presenceOwner == that && BTLEAdv::planPresenceOrder(presenceOrderState, bytes, count,
+                                                                             request.wLength, nowNanoseconds(), plan);
+    IOSimpleLockUnlockEnableInterrupt(presenceLock, interrupts);
+    if (!planned)
+        return false;
+    return submitPresenceOrder(that, provider, request, data, descriptor, length, completion, timeout, plan, result);
+}
+
 
 static IOReturn patched_device_request(void *that, IOService *provider, StandardUSB::DeviceRequest &request, void *data,
                                        IOMemoryDescriptor *descriptor, unsigned int &length,
@@ -636,15 +780,6 @@ static IOReturn patched_device_request(void *that, IOService *provider, Standard
             return sendIrkTranslation(that, provider, request, data, descriptor, length, completion, timeout, hci,
                                       hciLength);
     }
-    uint8_t presenceBytes[BTLEAdv::kPresenceOrderCommand] {};
-    const size_t presenceLength = capturePresenceData(hci, hciLength, request, data, descriptor,
-                                                     presenceBytes, sizeof(presenceBytes));
-    const bool expectedCapture = presenceOrderEnabled && hciLength >= 3 && hci[0] == 0x37 &&
-        hci[1] == 0x20 && request.wLength >= 7 && request.wLength <= sizeof(presenceBytes);
-    if (expectedCapture && !presenceLength)
-        return failedPresenceOrderSubmit(length, kIOReturnIOError);
-    BTLEAdv::PresenceOrderPlan presencePlan {};
-    bool havePresencePlan = false;
     bool legacyScanAddress = false;
     unsigned remoteReads = 0;
     BTLEAdv::Action action {};
@@ -652,7 +787,7 @@ static IOReturn patched_device_request(void *that, IOService *provider, Standard
         IOLockLock(hciLock);
         // A different controller than last time starts from nothing.
         if (hciOwner != that) {
-            if (presenceOrderEnabled) BTLEAdv::resetPresenceOrder(presenceOrderState, nowNanoseconds());
+            resetPresenceController(that);
             hciState = BTLEAdv::State{};
             hciOwner = that;
             // A different controller object (re-enumerated, or a second one): any pending duplicates
@@ -671,9 +806,6 @@ static IOReturn patched_device_request(void *that, IOService *provider, Standard
                 IOSimpleLockUnlock(lengthLock);
             }
         }
-        if (presenceLength)
-            havePresencePlan = BTLEAdv::planPresenceOrder(presenceOrderState, presenceBytes, presenceLength,
-                                                         request.wLength, nowNanoseconds(), presencePlan);
         legacyScanAddress = BTLEAdv::wantsLegacyScanAddress(hciState, hci, hciLength);
         BTLEAdv::notePrivacy(privacyStats, hci, hciLength);
         privacyChanged = true;
@@ -729,14 +861,15 @@ static IOReturn patched_device_request(void *that, IOService *provider, Standard
         noteHook("BTLEAdvFirstRequest", request.bRequest);
     }
     IOReturn result;
-    if (havePresencePlan) {
-        result = submitPresenceOrder(that, provider, request, data, descriptor, length, completion, timeout, presencePlan);
-    } else {
+    const bool submitted = presenceOrderEnabled &&
+        tryPresenceOrder(that, provider, request, data, descriptor, length, completion, timeout, hci, hciLength, result);
+    if (!submitted) {
         observePresenceSubmission(that, hci, hciLength, request.wLength);
         result = FunctionCast(patched_device_request, orig_device_request)(that, provider, request, data, descriptor,
                                                                          length, completion, timeout);
     }
-    if (result != kIOReturnSuccess && hciLength >= 3) invalidatePresenceObservation(0, that);
+    if (result != kIOReturnSuccess && hciLength >= 3)
+        invalidatePresenceObservation(0, that);
     if (advLogOn && hciLength >= 3) {
         const uint16_t op = uint16_t(hci[0] | hci[1] << 8);
         if (op == BTLEAdv::kOpLeSetExtAdvParams || op == BTLEAdv::kOpLeSetExtAdvEnable)
@@ -793,7 +926,8 @@ static void captureInterruptPipe(void *that, StandardUSB::EndpointDescriptor con
     // bEndpointAddress (offset 2, bit 7 = direction in), bmAttributes (offset 3, bits 0-1 = type).
     auto *bytes = reinterpret_cast<const uint8_t *>(descriptor);
     if (bytes[2] & 0x80 && (bytes[3] & 0x03) == 0x03) {
-        if (interruptPipe != that) invalidatePresenceObservation();
+        if (interruptPipe != that)
+            invalidatePresenceObservation();
         interruptPipe = that;
         // Shows in reports that the fix has a pipe to work with (#71).
         noteHook("BTLEAdvEventPipes", bumpCounter(eventPipes));
@@ -967,7 +1101,9 @@ static IOReturn patched_pipe_io(void *that, IOMemoryDescriptor *dataBuffer, uint
     const bool observe = presenceOrderEnabled && completion && dataBuffer && that == interruptPipe;
     uint64_t presenceEpoch = 0;
     if (observe) {
-        IOLockLock(hciLock); presenceEpoch = presenceOrderState.epoch; IOLockUnlock(hciLock);
+        const IOInterruptState interrupts = IOSimpleLockLockDisableInterrupt(presenceLock);
+        presenceEpoch = presenceOrderState.epoch;
+        IOSimpleLockUnlockEnableInterrupt(presenceLock, interrupts);
     }
     if (wrap || observe) {
         auto *delayed = static_cast<DelayedCompletion *>(IOMalloc(sizeof(DelayedCompletion)));
@@ -977,7 +1113,9 @@ static IOReturn patched_pipe_io(void *that, IOMemoryDescriptor *dataBuffer, uint
             // failed submit leaves the caller's structure as it was (audit BT01).
             delayed->original = *completion;
             delayed->buffer = dataBuffer;
-            delayed->rewrite = wrap; delayed->observe = observe; delayed->presenceEpoch = presenceEpoch;
+            delayed->rewrite = wrap;
+            delayed->observe = observe;
+            delayed->presenceEpoch = presenceEpoch;
             delayed->wrapped = *completion;
             delayed->wrapped.action = rewriteCompletion;
             delayed->wrapped.owner = delayed;
@@ -1141,8 +1279,15 @@ PluginConfiguration ADDPR(config) {
             });
         hciLock = IOLockAlloc();
         presenceOrderRequested = checkKernelArgument("-btleadvpresenceorder");
-        if (presenceOrderRequested && hciLock)
-            presencePublishCall = thread_call_allocate(publishPresence, nullptr);
+        if (presenceOrderRequested && hciLock) {
+            presenceLock = IOSimpleLockAlloc();
+            if (presenceLock)
+                presencePublishCall = thread_call_allocate(publishPresence, nullptr);
+            if (presenceLock && !presencePublishCall) {
+                IOSimpleLockFree(presenceLock);
+                presenceLock = nullptr;
+            }
+        }
         lengthLock = IOSimpleLockAlloc();
         if (!lengthLock)
             SYSLOG("btleadv", "no lock for the data length fix, it stays off");
