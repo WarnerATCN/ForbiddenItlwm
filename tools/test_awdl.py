@@ -39,6 +39,7 @@ subprocess.run(["python3", str(root / "tests/monitor_probe.py")], check=True)
 subprocess.run(["python3", str(root / "tests/awdl_reconnect_recovery.py")], check=True)
 # Joins in crowded places and on 802.1X networks: extracted net80211 bodies (#69, runmain).
 subprocess.run(["python3", str(root / "tests/node_cache_join.py")], check=True)
+subprocess.run(["python3", str(root / "tests/ht_primary_channel.py")], check=True)
 subprocess.run(["python3", str(root / "tests/wcl_enterprise_link.py")], check=True)
 subprocess.run(["python3", str(root / "tests/wcl_lid_wake.py")], check=True)
 subprocess.run(["python3", str(root / "tests/awdl_tlc_rates.py")], check=True)
@@ -89,11 +90,13 @@ subprocess.run(["python3", str(root / "tests/awdl_amsdu_send.py")], check=True)
 
 subprocess.run(["python3",str(root / "tests/btleadv_receiver_kernel.py")],check=True)
 subprocess.run(["python3",str(root / "tools/build_receiver_identity.py")],check=True)
-# Country experiment validates the actual two-byte mailbox, including nonterminated input.
-subprocess.run(["python3", str(root / "tests/macos_country_mailbox.py")], check=True)
+
+# Plain LAR policy (#149): no firmware country override or source 9, beacon hints and channel substitution intact.
+subprocess.run(["python3", str(root / "tests/country_lar_policy.py")], check=True)
 
 subprocess.run(["python3", str(root / "tests/btleadv_irk_vsc.py")], check=True)
 
 subprocess.run(["python3", str(root / "tests/native_scan_driver.py")], check=True)
 
 subprocess.run(["python3", str(root / "tests/native_scan_notifications.py")], check=True)
+subprocess.run(["python3", str(root / "tests/awdl_queue_generation.py")], check=True)
